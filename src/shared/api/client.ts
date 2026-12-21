@@ -3,6 +3,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 
+import type { PipelineJob, StartPipelineInput } from "./pipeline";
 import type {
   AppConfig,
   Container,
@@ -69,4 +70,11 @@ export const commands = {
   // TMDB
   getTmdbDetails: (tmdbId: number, contentType: string) =>
     invoke<TmdbDetails>("get_tmdb_details", { tmdbId, contentType }),
+
+  // Local pipeline
+  startPipeline: (input: StartPipelineInput) =>
+    invoke<string>("start_pipeline", { input }),
+  getJob: (jobId: string) => invoke<PipelineJob | null>("get_job", { jobId }),
+  listJobs: () => invoke<PipelineJob[]>("list_jobs"),
+  cancelJob: (jobId: string) => invoke<boolean>("cancel_job", { jobId }),
 };

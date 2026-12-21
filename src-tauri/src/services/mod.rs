@@ -1,7 +1,10 @@
 pub mod auth;
 pub mod config;
+pub mod download;
 pub mod error;
 pub mod miteve_api;
 pub mod models;
+pub mod pipeline;
+pub mod scrape;
 pub mod slug;
 pub mod tmdb;

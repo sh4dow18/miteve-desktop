@@ -2,6 +2,7 @@ mod commands;
 mod services;
 
 use services::config::ConfigState;
+use services::pipeline::JobRegistry;
 use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -13,6 +14,7 @@ pub fn run() {
         .setup(|app| {
             let config = ConfigState::load(app.handle())?;
             app.manage(config);
+            app.manage(JobRegistry::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -38,7 +40,11 @@ pub fn run() {
             commands::api::add_seasons,
             commands::api::upload_to_server,
             commands::api::verify_dash,
-            commands::tmdb::get_tmdb_details
+            commands::tmdb::get_tmdb_details,
+            commands::pipeline::start_pipeline,
+            commands::pipeline::get_job,
+            commands::pipeline::list_jobs,
+            commands::pipeline::cancel_job
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

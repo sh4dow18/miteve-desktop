@@ -1,0 +1,677 @@
+//! Local content retrieval pipeline: one background job per suggestion,
+//! running idempotent steps (scrape, download, decompress, transcode, DASH
+//! packaging, verify, upload, register) and reporting progress through
+//! `pipeline://progress`, `pipeline://log` and `pipeline://done` events.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager};
+use tauri_plugin_shell::ShellExt;
+
+use super::{
+    config::AppConfig,
+    download,
+    error::AppError,
+    miteve_api::ApiClient,
+    models::{ContentRequest, SeasonRequest},
+    scrape::{self, ScrapeInput, ScrapeResult},
+    slug, tmdb,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Step {
+    Scrape,
+    Download,
+    Decompress,
+    Transcode1080,
+    Transcode360,
+    PackageDash,
+    Verify,
+    Upload,
+    Register,
+}
+
+impl Step {
+    pub const ALL: [Step; 9] = [
+        Step::Scrape,
+        Step::Download,
+        Step::Decompress,
+        Step::Transcode1080,
+        Step::Transcode360,
+        Step::PackageDash,
+        Step::Verify,
+        Step::Upload,
+        Step::Register,
+    ];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StepStatusKind {
+    Idle,
+    Running,
+    Success,
+    Error,
+    Skipped,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepStatus {
+    pub step: Step,
+    pub status: StepStatusKind,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PipelineJob {
+    pub id: String,
+    pub report_id: u32,
+    pub title: String,
+    pub content_type: String,
+    pub tmdb_id: i64,
+    pub season: Option<u32>,
+    pub episode: Option<u32>,
+    pub status: String,
+    pub steps: Vec<StepStatus>,
+    pub logs: Vec<String>,
+    pub workdir: String,
+}
+
+impl PipelineJob {
+    pub fn new(input: &StartPipelineInput) -> Self {
+        let millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or_default();
+        Self {
+            id: format!("{}-{millis}", input.report_id),
+            report_id: input.report_id,
+            title: input.custom_title.clone().unwrap_or_else(|| input.title.clone()),
+            content_type: input.content_type.clone(),
+            tmdb_id: input.tmdb_id,
+            season: input.season,
+            episode: input.episode,
+            status: "running".into(),
+            steps: Step::ALL
+                .iter()
+                .map(|step| StepStatus { step: *step, status: StepStatusKind::Idle, message: None })
+                .collect(),
+            logs: Vec::new(),
+            workdir: String::new(),
+        }
+    }
+}
+
+pub struct JobHandle {
+    job: Mutex<PipelineJob>,
+    cancel: AtomicBool,
+}
+
+impl JobHandle {
+    pub fn snapshot(&self) -> PipelineJob {
+        let guard = match self.job.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.clone()
+    }
+
+    pub fn update(&self, change: impl FnOnce(&mut PipelineJob)) {
+        let mut guard = match self.job.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        change(&mut guard);
+    }
+
+    pub fn set_step(&self, step: Step, status: StepStatusKind, message: Option<String>) {
+        self.update(|job| {
+            if let Some(entry) = job.steps.iter_mut().find(|entry| entry.step == step) {
+                entry.status = status;
+                entry.message = message;
+            }
+        });
+    }
+
+    pub fn push_log(&self, line: impl Into<String>) {
+        self.update(|job| {
+            job.logs.push(line.into());
+            let excess = job.logs.len().saturating_sub(500);
+            if excess > 0 {
+                job.logs.drain(..excess);
+            }
+        });
+    }
+
+    pub fn set_status(&self, status: &str) {
+        self.update(|job| job.status = status.to_string());
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+}
+
+#[derive(Default)]
+pub struct JobRegistry {
+    jobs: Mutex<HashMap<String, Arc<JobHandle>>>,
+}
+
+impl JobRegistry {
+    pub fn insert(&self, job: PipelineJob) -> Arc<JobHandle> {
+        let handle = Arc::new(JobHandle { job: Mutex::new(job), cancel: AtomicBool::new(false) });
+        if let Ok(mut jobs) = self.jobs.lock() {
+            jobs.insert(handle.snapshot().id, handle.clone());
+        }
+        handle
+    }
+
+    pub fn get(&self, id: &str) -> Option<Arc<JobHandle>> {
+        self.jobs.lock().ok().and_then(|jobs| jobs.get(id).cloned())
+    }
+
+    pub fn list(&self) -> Vec<PipelineJob> {
+        self.jobs
+            .lock()
+            .map(|jobs| jobs.values().map(|handle| handle.snapshot()).collect())
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartPipelineInput {
+    pub report_id: u32,
+    pub tmdb_id: i64,
+    pub title: String,
+    pub content_type: String,
+    pub year: Option<String>,
+    pub season: Option<u32>,
+    pub episode: Option<u32>,
+    pub custom_title: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LogLine {
+    job_id: String,
+    line: String,
+}
+
+fn emit(app: &AppHandle, handle: &JobHandle) {
+    let snapshot = handle.snapshot();
+    let _ = app.emit("pipeline://progress", &snapshot);
+    if let Some(last) = snapshot.logs.last() {
+        let _ = app.emit(
+            "pipeline://log",
+            LogLine { job_id: snapshot.id.clone(), line: last.clone() },
+        );
+    }
+}
+
+fn fail(app: &AppHandle, handle: &JobHandle, step: Step, error: &AppError) {
+    handle.set_step(step, StepStatusKind::Error, Some(error.to_string()));
+    handle.push_log(format!("error: {error}"));
+    handle.set_status(if handle.is_cancelled() { "cancelled" } else { "failed" });
+    emit(app, handle);
+    let _ = app.emit("pipeline://done", handle.snapshot());
+}
+
+pub async fn run(
+    app: AppHandle,
+    config: AppConfig,
+    handle: Arc<JobHandle>,
+    input: StartPipelineInput,
+) {
+    match execute(&app, &config, &handle, &input).await {
+        Ok(()) => {
+            handle.set_status("completed");
+            handle.push_log("pipeline completed");
+            emit(&app, &handle);
+            let _ = app.emit("pipeline://done", handle.snapshot());
+        }
+        Err(error) => fail(&app, &handle, current_step(&handle), &error),
+    }
+}
+
+fn current_step(handle: &JobHandle) -> Step {
+    handle
+        .snapshot()
+        .steps
+        .iter()
+        .find(|entry| entry.status == StepStatusKind::Running)
+        .map(|entry| entry.step)
+        .unwrap_or(Step::Scrape)
+}
+
+struct Run {
+    app: AppHandle,
+    config: AppConfig,
+    handle: Arc<JobHandle>,
+    input: StartPipelineInput,
+    workdir: PathBuf,
+    slug: String,
+    series: bool,
+    media: Option<PathBuf>,
+    scrape: Option<ScrapeResult>,
+}
+
+impl Run {
+    fn step_start(&self, step: Step, message: impl Into<String>) -> Result<(), AppError> {
+        if self.handle.is_cancelled() {
+            return Err(AppError::Network("cancelled".into()));
+        }
+        self.handle.set_step(step, StepStatusKind::Running, None);
+        self.handle.push_log(format!("[{step:?}] {}", message.into()));
+        emit(&self.app, &self.handle);
+        Ok(())
+    }
+
+    fn step_done(&self, step: Step, message: impl Into<String>) {
+        self.handle.set_step(step, StepStatusKind::Success, Some(message.into()));
+        emit(&self.app, &self.handle);
+    }
+
+    fn step_skip(&self, step: Step, message: impl Into<String>) {
+        self.handle.set_step(step, StepStatusKind::Skipped, Some(message.into()));
+        emit(&self.app, &self.handle);
+    }
+
+    async fn sidecar(&self, program: &str, args: &[String]) -> Result<(), AppError> {
+        let command = self
+            .app
+            .shell()
+            .sidecar(program)
+            .map_err(|e| AppError::Config(format!("sidecar {program} not available: {e}")))?;
+        let output = command
+            .args(args)
+            .output()
+            .await
+            .map_err(|e| AppError::Network(format!("{program} failed to run: {e}")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let tail: String = stderr.chars().rev().take(600).collect::<Vec<_>>().into_iter().rev().collect();
+            return Err(AppError::Unavailable(format!("{program} exited with an error: {tail}")));
+        }
+        Ok(())
+    }
+}
+
+fn archive_name(download_url: &str, slug: &str, series: bool, season: Option<u32>, episode: Option<u32>) -> PathBuf {
+    let last = download_url
+        .split('?')
+        .next()
+        .unwrap_or(download_url)
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .trim();
+    let candidate = if last.contains('.') && last.len() <= 120 { last.to_string() } else { format!("{slug}.rar") };
+    if series {
+        PathBuf::from(format!(
+            "{slug}/season-{}/episode-{}",
+            season.unwrap_or(1),
+            episode.unwrap_or(1)
+        ))
+        .join(candidate)
+    } else {
+        PathBuf::from(candidate)
+    }
+}
+
+fn find_media(dir: &Path) -> Option<PathBuf> {
+    let mut best: Option<PathBuf> = None;
+    let mut best_size = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+            if !matches!(ext.as_str(), "mp4" | "mkv" | "avi" | "webm") {
+                continue;
+            }
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if size >= best_size {
+                best_size = size;
+                best = Some(path);
+            }
+        }
+    }
+    best
+}
+
+fn patch_subs_mpd(mpd: &Path, subs: &Path) -> Result<(), AppError> {
+    if !subs.exists() {
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(mpd).map_err(AppError::Io)?;
+    if text.contains("subs.vtt") {
+        return Ok(());
+    }
+    let adaptation = format!(
+        "  <AdaptationSet contentType=\"text\" mimeType=\"text/vtt\" lang=\"es\" segmentAlignment=\"true\">\n            <Representation id=\"subs\" bandwidth=\"256\" mimeType=\"text/vtt\">\n              <BaseURL>{}</BaseURL>\n            </Representation>\n          </AdaptationSet>\n        ",
+        subs.file_name().and_then(|n| n.to_str()).unwrap_or("subs.vtt")
+    );
+    let patched = text.replacen("</Period>", &format!("{adaptation}</Period>"), 1);
+    std::fs::write(mpd, patched).map_err(AppError::Io)
+}
+
+async fn execute(
+    app: &AppHandle,
+    config: &AppConfig,
+    handle: &Arc<JobHandle>,
+    input: &StartPipelineInput,
+) -> Result<(), AppError> {
+    let app_data = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| AppError::Config(format!("cannot resolve app data dir: {e}")))?;
+    let workdir = app_data.join("work").join(input.report_id.to_string());
+    std::fs::create_dir_all(&workdir)?;
+
+    let series = tmdb::is_series(&input.content_type);
+    let base_title = input.custom_title.clone().unwrap_or_else(|| input.title.clone());
+    let mut slug = slug::slugify(&base_title);
+    if series {
+        slug = slug::slug_without_year(&slug);
+    }
+
+    handle.update(|job| job.workdir = workdir.display().to_string());
+
+    let mut run = Run {
+        app: app.clone(),
+        config: config.clone(),
+        handle: handle.clone(),
+        input: input.clone(),
+        workdir,
+        slug,
+        series,
+        media: None,
+        scrape: None,
+    };
+
+    // 1. Scrape
+    run.step_start(Step::Scrape, "searching sources")?;
+    let source = scrape::find_source(
+        &run.config,
+        &ScrapeInput {
+            tmdb_id: run.input.tmdb_id,
+            title: run.input.title.clone(),
+            year: run.input.year.clone(),
+            content_type: run.input.content_type.clone(),
+            season: run.input.season,
+            episode: run.input.episode,
+        },
+    )
+    .await?;
+    run.handle.push_log(format!("source: {} -> {}", source.provider, source.page_url));
+    run.step_done(Step::Scrape, format!("provider {}", source.provider));
+    run.scrape = Some(source);
+
+    // 2. Download
+    run.step_start(Step::Download, "downloading archive")?;
+    let url = run.scrape.as_ref().map(|s| s.download_url.clone()).unwrap_or_default();
+    let dest = run.workdir.join(archive_name(&url, &run.slug, run.series, run.input.season, run.input.episode));
+    if dest.exists() {
+        run.step_skip(Step::Download, format!("already present: {}", dest.display()));
+    } else {
+        let report = download::download_to_file(&url, &dest).await?;
+        run.handle.push_log(format!("downloaded {} bytes", report.bytes));
+        run.step_done(Step::Download, format!("{} bytes", report.bytes));
+    }
+
+    // 3. Decompress
+    run.step_start(Step::Decompress, "extracting archive")?;
+    let ext = dest.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    if matches!(ext.as_str(), "mp4" | "mkv" | "avi" | "webm") {
+        run.media = Some(dest.clone());
+        run.step_skip(Step::Decompress, "the source is already a media file");
+    } else {
+        let extract_dir = run.workdir.join("extracted");
+        std::fs::create_dir_all(&extract_dir)?;
+        run.sidecar(
+            "unrar",
+            &[
+                "x".into(),
+                "-pcc".into(),
+                "-o+".into(),
+                dest.display().to_string(),
+                format!("{}\\", extract_dir.display()),
+            ],
+        )
+        .await?;
+        let media = find_media(&extract_dir)
+            .ok_or_else(|| AppError::NotFound("no media file inside the archive".into()))?;
+        run.handle.push_log(format!("extracted: {}", media.display()));
+        run.media = Some(media);
+        run.step_done(Step::Decompress, "archive extracted");
+    }
+    let media = run
+        .media
+        .clone()
+        .ok_or_else(|| AppError::NotFound("no media file to transform".into()))?;
+
+    // 4. Transcode 1080p
+    let av1 = run.workdir.join(format!("{}-av1.mkv", run.slug));
+    run.step_start(Step::Transcode1080, "transcoding 1080p (AV1)")?;
+    if av1.exists() {
+        run.step_skip(Step::Transcode1080, "already transcoded");
+    } else {
+        run.sidecar(
+            "ffmpeg",
+            &[
+                "-y".into(),
+                "-i".into(),
+                media.display().to_string(),
+                "-c:v".into(),
+                "libsvtav1".into(),
+                "-crf".into(),
+                "33".into(),
+                "-preset".into(),
+                "6".into(),
+                "-pix_fmt".into(),
+                "yuv420p".into(),
+                "-c:a".into(),
+                "libopus".into(),
+                "-b:a".into(),
+                "112k".into(),
+                "-ac".into(),
+                "2".into(),
+                av1.display().to_string(),
+            ],
+        )
+        .await?;
+        run.step_done(Step::Transcode1080, "1080p variant ready");
+    }
+
+    // 5. Transcode 360p
+    let low = run.workdir.join(format!("{}-low.mkv", run.slug));
+    run.step_start(Step::Transcode360, "transcoding 360p")?;
+    if low.exists() {
+        run.step_skip(Step::Transcode360, "already transcoded");
+    } else {
+        run.sidecar(
+            "ffmpeg",
+            &[
+                "-y".into(),
+                "-i".into(),
+                media.display().to_string(),
+                "-vf".into(),
+                "scale=640:360".into(),
+                "-c:v".into(),
+                "libsvtav1".into(),
+                "-crf".into(),
+                "34".into(),
+                "-maxrate".into(),
+                "400k".into(),
+                "-pix_fmt".into(),
+                "yuv420p10le".into(),
+                "-c:a".into(),
+                "libopus".into(),
+                "-b:a".into(),
+                "64k".into(),
+                low.display().to_string(),
+            ],
+        )
+        .await?;
+        run.step_done(Step::Transcode360, "360p variant ready");
+    }
+
+    // 6. Package DASH
+    let dash_dir = run.workdir.join(&run.slug);
+    let manifest = dash_dir.join("manifest.mpd");
+    run.step_start(Step::PackageDash, "packaging DASH")?;
+    if manifest.exists() {
+        run.step_skip(Step::PackageDash, "manifest already exists");
+    } else {
+        std::fs::create_dir_all(&dash_dir)?;
+        run.sidecar(
+            "ffmpeg",
+            &[
+                "-y".into(),
+                "-i".into(),
+                av1.display().to_string(),
+                "-i".into(),
+                low.display().to_string(),
+                "-map".into(),
+                "0".into(),
+                "-map".into(),
+                "1".into(),
+                "-c".into(),
+                "copy".into(),
+                "-f".into(),
+                "dash".into(),
+                "-seg_duration".into(),
+                "6".into(),
+                "-use_template".into(),
+                "1".into(),
+                "-use_timeline".into(),
+                "1".into(),
+                manifest.display().to_string(),
+            ],
+        )
+        .await?;
+        patch_subs_mpd(&manifest, &dash_dir.join("subs.vtt"))?;
+        run.step_done(Step::PackageDash, "DASH manifest ready");
+    }
+
+    // 7. Verify (local layout)
+    run.step_start(Step::Verify, "verifying local output")?;
+    if !manifest.exists() {
+        return Err(AppError::NotFound("manifest.mpd missing after packaging".into()));
+    }
+    run.step_done(Step::Verify, "local DASH layout is complete");
+
+    // 8. Upload (miteve-api handles the server-side copy)
+    run.step_start(Step::Upload, "uploading to the server")?;
+    let api = ApiClient::with_session(&run.config)?;
+    let remote_name = if run.series {
+        format!("{}/season-{}/episode-{}", run.slug, run.input.season.unwrap_or(1), run.input.episode.unwrap_or(1))
+    } else {
+        run.slug.clone()
+    };
+    match api.upload_to_server(&remote_name).await {
+        Ok(response) => {
+            run.handle.push_log(format!("upload: {}", response.message));
+            run.step_done(Step::Upload, "uploaded");
+        }
+        Err(error) => {
+            run.handle.push_log(format!(
+                "upload is not available yet on miteve-api (pending endpoint decision): {error}"
+            ));
+            return Err(error);
+        }
+    }
+
+    // 9. Register (content + seasons + suggestion status)
+    run.step_start(Step::Register, "registering content")?;
+    register(&api, &run).await?;
+    run.step_done(Step::Register, "content registered");
+    Ok(())
+}
+
+async fn register(api: &ApiClient, run: &Run) -> Result<(), AppError> {
+    let details = tmdb::fetch_details(&run.config, run.input.tmdb_id, &run.input.content_type).await?;
+    let type_id: i64 = if run.series { 2 } else { 1 };
+
+    let existing = api.get_content_by_tmdb(run.input.tmdb_id).await?;
+    let content_id = match existing {
+        Some(content) => {
+            run.handle.push_log(format!("content exists: {}", content.id));
+            let mut request = content.to_request(false);
+            request.coming_soon = false;
+            api.update_content(&content.id, &request).await?;
+            content.id
+        }
+        None => {
+            let request = ContentRequest {
+                tmdb_id: run.input.tmdb_id,
+                title: details.title.clone(),
+                year: details.year.as_deref().and_then(|y| y.parse().ok()).unwrap_or(0),
+                tagline: None,
+                description: details.overview.clone(),
+                rating: details.rating as f32,
+                age: 0,
+                cover: details.poster_url.clone().unwrap_or_default(),
+                background: details.backdrop_url.clone().unwrap_or_default(),
+                trailer: String::new(),
+                trailer_duration: 0,
+                end_time: None,
+                coming_soon: false,
+                note: None,
+                type_id,
+                genres_list: Vec::new(),
+                container_id: 0,
+                container_position: 0,
+            };
+            let created = api.create_content(&request).await?;
+            run.handle.push_log(format!("content created: {}", created.id));
+            created.id
+        }
+    };
+
+    if run.series {
+        let season_number = run.input.season.unwrap_or(1) as i32;
+        let episode_number = run.input.episode.unwrap_or(1) as i32;
+        let seasons = api
+            .add_seasons(
+                &content_id,
+                &SeasonRequest {
+                    season_number,
+                    coming_soon: false,
+                    episodes_list: vec![super::models::EpisodeRequest {
+                        episode_number,
+                        title: format!("Episodio {episode_number}"),
+                        description: String::new(),
+                        cover: details.backdrop_url.clone().unwrap_or_default(),
+                    }],
+                },
+            )
+            .await;
+        match seasons {
+            Ok(_) => run.handle.push_log(format!("season {season_number} episode {episode_number} registered")),
+            Err(error) => run.handle.push_log(format!("season registration skipped: {error}")),
+        }
+    }
+
+    api.update_suggestion_status(run.input.report_id as i64, 2, None).await?;
+    run.handle.push_log("suggestion marked as approved");
+    Ok(())
+}
