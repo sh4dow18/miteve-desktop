@@ -134,6 +134,15 @@ export interface SessionInfo {
   expiresAt: number;
 }
 
+export interface TmdbDetails {
+  title: string;
+  posterUrl: string | null;
+  backdropUrl: string | null;
+  year: string | null;
+  rating: number;
+  overview: string;
+}
+
 export interface AppConfig {
   apiBaseUrl: string | null;
   tmdbApiKey: string | null;

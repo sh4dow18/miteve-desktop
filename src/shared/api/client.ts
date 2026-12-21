@@ -15,6 +15,7 @@ import type {
   SeasonRequest,
   SessionInfo,
   SuggestedContentReport,
+  TmdbDetails,
   UploadResponse,
 } from "./types";
 
@@ -64,4 +65,8 @@ export const commands = {
     invoke<UploadResponse>("upload_to_server", { filename }),
   verifyDash: (slug: string, contentType: string, tmdbId: number) =>
     invoke<string>("verify_dash", { slug, contentType, tmdbId }),
+
+  // TMDB
+  getTmdbDetails: (tmdbId: number, contentType: string) =>
+    invoke<TmdbDetails>("get_tmdb_details", { tmdbId, contentType }),
 };

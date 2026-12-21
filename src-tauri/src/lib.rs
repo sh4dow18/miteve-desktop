@@ -37,7 +37,8 @@ pub fn run() {
             commands::api::update_content,
             commands::api::add_seasons,
             commands::api::upload_to_server,
-            commands::api::verify_dash
+            commands::api::verify_dash,
+            commands::tmdb::get_tmdb_details
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
