@@ -6,8 +6,8 @@ pub enum AppError {
     Config(String),
     #[error("network error: {0}")]
     Network(String),
-    #[error("authentication required")]
-    Auth,
+    #[error("authentication error: {0}")]
+    Auth(String),
     #[error("not found: {0}")]
     NotFound(String),
     #[error("conflict: {0}")]
@@ -16,4 +16,11 @@ pub enum AppError {
     Unavailable(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Commands expose `Result<T, String>`; this lets `?` convert typed errors.
+impl From<AppError> for String {
+    fn from(error: AppError) -> Self {
+        error.to_string()
+    }
 }
