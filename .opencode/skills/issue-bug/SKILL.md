@@ -11,6 +11,7 @@ This skill covers ONLY issue text generation for bugs. It does NOT change code, 
 
 ## Order
 
+- Title format: `<emoji> <short English title>` (e.g. `🐛 Upload fails with 401`). The entire issue is written in English.
 - Input: title only. Infer reasonable content + repo context; never invent out-of-scope work.
 - Output: ONLY a copyable markdown block, no intro/outro, with EXACTLY these fields in order:
   `## Description`, `## Steps to Reproduce`, `## Expected Behavior`, `## Actual Behavior`, `## Objective`, `## Reported By`, `## Screenshots`.

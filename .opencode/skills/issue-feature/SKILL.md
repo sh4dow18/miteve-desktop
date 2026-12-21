@@ -11,6 +11,7 @@ This skill covers ONLY issue text generation for features. It does NOT change co
 
 ## Order
 
+- Title format: `<emoji> <short English title>` (e.g. `🖥️ Create Miteve Desktop app`). The entire issue is written in English.
 - Input: title only. Infer reasonable content + repo context; never invent out-of-scope work.
 - Output: ONLY a copyable markdown block, no intro/outro, with EXACTLY these fields in order:
   `## User Story`, `## Description`, `## Acceptance Criteria`, `## Objective`, `## Reported By`, `## Mockups`.

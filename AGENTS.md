@@ -28,6 +28,7 @@ MiTeVe desktop app: Tauri 2 (Rust core) + Vite + React 19 + TypeScript + Tailwin
 ## Conventions
 
 - Visible UI text in Spanish; code, branches, commits, PRs, issues, and docs in English.
+- Issues: always written fully in English; title format `<emoji> <short English title>`.
 - Styling with Tailwind v4 (tokens centralized; not installed in `package.json` yet) over the existing CSS files.
 - Rust: return `Result<T, String>` (serializable error message) from commands; no `unwrap()`/`expect()` in service logic; map errors to clear messages.
 - Current state: Vite + React + Tauri scaffold with the demo `greet` command; replace it with product commands in `src-tauri/src/commands`.
