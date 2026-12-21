@@ -1,0 +1,80 @@
+name: "🐛 Report a Bug"
+description: "Report a bug or error in MiTeVe-Desktop"
+labels: ["Bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Please complete the information below to help us reproduce it.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: "Description"
+      description: "Detailed description of the bug"
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: "Steps to Reproduce"
+      description: "Steps to reproduce the error"
+      placeholder: |
+        1. Open the app and go to 'Solicitar contenido'
+        2. Click on '...'
+        3. See the error
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: "Expected Behavior"
+      description: "What should happen"
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: "Actual Behavior"
+      description: "What happens currently"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: objective
+    attributes:
+      label: "Objective"
+      description: "Area(s) affected. Select one or more."
+      options:
+        - label: "Request content"
+        - label: "Suggestions"
+        - label: "Local pipeline"
+        - label: "Admin/UI"
+        - label: "API"
+        - label: "Packaging"
+        - label: "General"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: reported_by
+    attributes:
+      label: "Reported By"
+      description: "Who is reporting the issue?"
+      options:
+        - MiTeVe Team
+        - QA
+        - User
+    validations:
+      required: true
+
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: "Screenshots"
+      description: "Attach screenshots/evidence"
+    validations:
+      required: true

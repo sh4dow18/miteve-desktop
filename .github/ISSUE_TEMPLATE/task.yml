@@ -1,0 +1,49 @@
+name: "📋 Create a Task"
+description: "General task or improvement for MiTeVe-Desktop"
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: "Description"
+      description: "Task description"
+    validations:
+      required: true
+
+  - type: textarea
+    id: tasks
+    attributes:
+      label: "Tasks"
+      description: "List of subtasks"
+      placeholder: |
+        - [ ] Task 1
+        - [ ] Task 2
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: objective
+    attributes:
+      label: "Objective"
+      description: "Area(s) affected. Select one or more."
+      options:
+        - label: "Request content"
+        - label: "Suggestions"
+        - label: "Local pipeline"
+        - label: "Admin/UI"
+        - label: "API"
+        - label: "Packaging"
+        - label: "General"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: reported_by
+    attributes:
+      label: "Reported By"
+      description: "Who is reporting the issue?"
+      options:
+        - MiTeVe Team
+        - QA
+        - User
+    validations:
+      required: true

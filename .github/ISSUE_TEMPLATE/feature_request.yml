@@ -1,0 +1,102 @@
+name: "✨ Request a New Feature"
+description: "Request a new feature for MiTeVe-Desktop"
+labels: ["Request"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for proposing a new feature.
+
+  - type: textarea
+    id: user_story
+    attributes:
+      label: "User Story"
+      description: "Format: As [role], I want [feature], so that [benefit]"
+      placeholder: |
+        **As** an administrator
+        **I want** to see pending suggestions in the app
+        **So that** I can request the missing content
+    validations:
+      required: true
+
+  - type: textarea
+    id: as_role
+    attributes:
+      label: "As"
+      description: "User role (e.g., administrator, maintainer)"
+      placeholder: "As an administrator"
+    validations:
+      required: true
+
+  - type: textarea
+    id: i_want
+    attributes:
+      label: "I Want"
+      description: "Desired feature or action"
+      placeholder: "I want to see pending suggestions in the app"
+    validations:
+      required: true
+
+  - type: textarea
+    id: so_that
+    attributes:
+      label: "So That"
+      description: "Benefit or purpose"
+      placeholder: "So that I can request the missing content"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: "Description"
+      description: "Detailed description of the feature"
+    validations:
+      required: true
+
+  - type: textarea
+    id: criteria
+    attributes:
+      label: "Acceptance Criteria"
+      description: "Checklist of what the feature must satisfy"
+      placeholder: |
+        - [ ] Criterion 1
+        - [ ] Criterion 2
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: objective
+    attributes:
+      label: "Objective"
+      description: "Area(s) this feature belongs to. Select one or more."
+      options:
+        - label: "Request content"
+        - label: "Suggestions"
+        - label: "Local pipeline"
+        - label: "Admin/UI"
+        - label: "API"
+        - label: "Packaging"
+        - label: "General"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: reported_by
+    attributes:
+      label: "Reported By"
+      description: "Who is reporting the issue?"
+      options:
+        - MiTeVe Team
+        - QA
+        - User
+    validations:
+      required: true
+
+  - type: textarea
+    id: mockups
+    attributes:
+      label: "Mockups"
+      description: "Mockups, designs, or Figma links (optional)"
+    validations:
+      required: false
