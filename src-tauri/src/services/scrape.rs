@@ -80,8 +80,9 @@ pub struct DownloadEntry {
     pub lang: String,
     #[serde(default)]
     pub quality: String,
+    /// The API sends either a string or a number here; keep it opaque.
     #[serde(default)]
-    pub size: String,
+    pub size: Option<serde_json::Value>,
 }
 
 pub fn http() -> reqwest::Client {
