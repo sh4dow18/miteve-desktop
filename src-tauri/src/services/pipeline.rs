@@ -358,6 +358,35 @@ impl Run {
     }
 }
 
+/// Opens a small webview on the Mediafire page so Cloudflare's challenge runs
+/// in a real browser engine, then reads the clearance cookie from its jar.
+async fn solve_cloudflare(app: &tauri::AppHandle, url: &str) -> Result<String, AppError> {
+    let parsed = url
+        .parse()
+        .map_err(|e| AppError::Config(format!("invalid mediafire url: {e}")))?;
+    let window =
+        tauri::WebviewWindowBuilder::new(app, "cloudflare-verify", tauri::WebviewUrl::External(parsed))
+            .title("Verificando Cloudflare…")
+            .inner_size(520.0, 720.0)
+            .user_agent(scrape::BROWSER_UA)
+            .build()
+            .map_err(|e| {
+                AppError::Unavailable(format!("no se pudo abrir la ventana de verificación: {e}"))
+            })?;
+    for _ in 0..60 {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        if let Ok(cookies) = window.cookies() {
+            if let Some(cookie) = cookies.iter().find(|cookie| cookie.name() == "cf_clearance") {
+                let header = format!("cf_clearance={}", cookie.value());
+                let _ = window.close();
+                return Ok(header);
+            }
+        }
+    }
+    let _ = window.close();
+    Err(AppError::Unavailable("Cloudflare no se resolvió a tiempo".into()))
+}
+
 pub fn workdir_for(
     app_data: &std::path::Path,
     report_id: u32,
@@ -506,7 +535,7 @@ async fn execute(
 
     // 1. Scrape
     if run.step_start(Step::Scrape, "searching sources")? {
-        let source = scrape::find_source(
+        let mut source = scrape::find_source(
             &run.config,
             &ScrapeInput {
                 title: run.input.title.clone(),
@@ -523,6 +552,31 @@ async fn execute(
             if reason.to_lowercase().contains("cloudflare") {
                 run.handle
                     .push_log("Cloudflare bloqueó Mediafire - se usa torrent como respaldo".to_string());
+                let mediafire_page = source
+                    .all_downloads
+                    .iter()
+                    .map(|entry| {
+                        if entry.url_raw.is_empty() { entry.url.clone() } else { entry.url_raw.clone() }
+                    })
+                    .find(|url| url.to_lowercase().contains("mediafire.com"));
+                if let Some(page) = mediafire_page {
+                    run.handle
+                        .push_log("Cloudflare detectado - abriendo ventana de verificación...".to_string());
+                    match solve_cloudflare(&run.app, &page).await {
+                        Ok(cookie) => match scrape::resolve_mediafire_with_cookie(&page, &cookie).await {
+                            Ok(direct) => {
+                                run.handle.push_log("Cloudflare resuelto - usando Mediafire".to_string());
+                                source.download_url = direct;
+                            }
+                            Err(error) => run
+                                .handle
+                                .push_log(format!("Mediafire sigue bloqueado: {error}")),
+                        },
+                        Err(error) => run
+                            .handle
+                            .push_log(format!("Verificación Cloudflare falló: {error}")),
+                    }
+                }
             }
         }
         for entry in &source.all_downloads {

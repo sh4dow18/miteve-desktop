@@ -465,15 +465,57 @@ pub async fn fetch_player(
 }
 
 /// Resolve a Mediafire share page to its direct download link.
-pub async fn resolve_mediafire(client: &reqwest::Client, page_url: &str) -> Result<String, AppError> {
+pub async fn resolve_mediafire(
+    client: &reqwest::Client,
+    page_url: &str,
+    cookie: Option<&str>,
+) -> Result<String, AppError> {
     let url = clean_url(page_url);
     if !url.to_lowercase().contains("mediafire.com") {
         return Err(AppError::Config("URL no es de mediafire".into()));
     }
-    let body = http_get(client, &url, BROWSER_ACCEPT).await?;
+    let body = match cookie {
+        Some(cookie) => http_get_with_cookie(client, &url, BROWSER_ACCEPT, cookie).await?,
+        None => http_get(client, &url, BROWSER_ACCEPT).await?,
+    };
     let direct = extract_mediafire_direct(&body)
         .ok_or_else(|| AppError::NotFound(format!("Mediafire direct link in {url}")))?;
     Ok(clean_url(&direct.replace("&amp;", "&")))
+}
+
+/// Re-resolves a Mediafire page with a Cloudflare clearance cookie obtained
+/// from the verification webview.
+pub async fn resolve_mediafire_with_cookie(page_url: &str, cookie: &str) -> Result<String, AppError> {
+    let client = http();
+    resolve_mediafire(&client, page_url, Some(cookie)).await
+}
+
+/// GET with the browser header set plus an explicit Cookie header; used to
+/// retry Mediafire after the webview solved the Cloudflare challenge.
+async fn http_get_with_cookie(
+    client: &reqwest::Client,
+    url: &str,
+    accept: &str,
+    cookie: &str,
+) -> Result<String, AppError> {
+    let response = client
+        .get(url)
+        .header(reqwest::header::ACCEPT, accept)
+        .header(reqwest::header::COOKIE, cookie)
+        .send()
+        .await
+        .map_err(|e| AppError::Network(e.to_string()))?;
+    let status = response.status();
+    let body = response
+        .text()
+        .await
+        .map_err(|e| AppError::Network(e.to_string()))?;
+    if status.is_success() && !is_cloudflare_challenge(&body) {
+        return Ok(body);
+    }
+    Err(AppError::Unavailable(format!(
+        "Mediafire HTTP {status} con cookie de verificación"
+    )))
 }
 
 /// Full discovery for one report: lamovie (org, then la) is the only provider
@@ -560,7 +602,7 @@ pub async fn find_source(
 
     let mut fallback_reason = None;
     let download_url = if raw.to_lowercase().contains("mediafire.com") {
-        match resolve_mediafire(&client, &raw).await {
+        match resolve_mediafire(&client, &raw, None).await {
             Ok(direct) => direct,
             Err(error) => match torrent_candidate(&entries) {
                 Some(torrent) => {
@@ -650,7 +692,7 @@ mod tests {
         let chosen_url = if chosen.url_raw.is_empty() { &chosen.url } else { &chosen.url_raw };
         println!("chosen: {chosen_url}");
         if chosen_url.contains("mediafire.com") {
-            println!("resolve: {:?}", resolve_mediafire(&client, chosen_url).await);
+            println!("resolve: {:?}", resolve_mediafire(&client, chosen_url, None).await);
         }
     }
 

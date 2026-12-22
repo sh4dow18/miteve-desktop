@@ -427,6 +427,6 @@ pub async fn resolve_source(source: &AnimeSource) -> Result<String, AppError> {
         return Ok(source.mediafire_url.clone());
     }
     let client = client();
-    resolve_mediafire(&client, &source.mediafire_url).await
+    resolve_mediafire(&client, &source.mediafire_url, None).await
 }
 
