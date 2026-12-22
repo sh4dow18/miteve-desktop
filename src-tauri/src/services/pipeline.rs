@@ -429,14 +429,11 @@ fn patch_subs_mpd(mpd: &Path, subs: &Path) -> Result<(), AppError> {
         return Ok(());
     }
     let text = std::fs::read_to_string(mpd).map_err(AppError::Io)?;
-    if text.contains("subs.vtt") {
-        return Ok(());
-    }
     let adaptation = format!(
-        "  <AdaptationSet contentType=\"text\" mimeType=\"text/vtt\" lang=\"es\" segmentAlignment=\"true\">\n            <Representation id=\"subs\" bandwidth=\"256\" mimeType=\"text/vtt\">\n              <BaseURL>{}</BaseURL>\n            </Representation>\n          </AdaptationSet>\n        ",
+        "  <AdaptationSet mimeType=\"text/vtt\" lang=\"es\">\n      <Representation id=\"subtitles_es\" bandwidth=\"256\">\n        <BaseURL>{}</BaseURL>\n      </Representation>\n    </AdaptationSet>\n</Period>",
         subs.file_name().and_then(|n| n.to_str()).unwrap_or("subs.vtt")
     );
-    let patched = text.replacen("</Period>", &format!("{adaptation}</Period>"), 1);
+    let patched = text.replace("</Period>", &adaptation);
     std::fs::write(mpd, patched).map_err(AppError::Io)
 }
 
@@ -675,8 +672,18 @@ async fn execute(
             "ffmpeg",
             &[
                 "-y".into(),
+                "-fflags".into(),
+                "+genpts".into(),
                 "-i".into(),
                 media.display().to_string(),
+                "-map".into(),
+                "0:v:0".into(),
+                "-map".into(),
+                "0:a:0?".into(),
+                "-map".into(),
+                "0:s:0?".into(),
+                "-vf".into(),
+                "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1".into(),
                 "-c:v".into(),
                 "libsvtav1".into(),
                 "-crf".into(),
@@ -691,6 +698,8 @@ async fn execute(
                 "112k".into(),
                 "-ac".into(),
                 "2".into(),
+                "-af".into(),
+                "aresample=async=1:first_pts=0".into(),
                 av1.display().to_string(),
             ],
         )
@@ -705,31 +714,36 @@ async fn execute(
         if low.exists() {
             run.step_skip(Step::Transcode360, "already transcoded");
         } else {
-            let media = run
-                .media
-                .clone()
-                .or_else(|| find_media(&run.workdir))
-                .ok_or_else(|| AppError::NotFound("no media file to transform".into()))?;
+            if !av1.exists() {
+                return Err(AppError::NotFound(format!(
+                    "{} not found: run the 1080p step first",
+                    av1.display()
+                )));
+            }
             run.sidecar(
             "ffmpeg",
             &[
                 "-y".into(),
                 "-i".into(),
-                media.display().to_string(),
+                av1.display().to_string(),
+                "-map".into(),
+                "0:v:0".into(),
                 "-vf".into(),
-                "scale=640:360".into(),
+                "scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2,setsar=1".into(),
                 "-c:v".into(),
                 "libsvtav1".into(),
+                "-preset".into(),
+                "6".into(),
                 "-crf".into(),
                 "34".into(),
                 "-maxrate".into(),
                 "400k".into(),
+                "-bufsize".into(),
+                "800k".into(),
                 "-pix_fmt".into(),
                 "yuv420p10le".into(),
-                "-c:a".into(),
-                "libopus".into(),
-                "-b:a".into(),
-                "64k".into(),
+                "-svtav1-params".into(),
+                "lp=0:tile-columns=1:tile-rows=1".into(),
                 low.display().to_string(),
             ],
         )
@@ -751,6 +765,26 @@ async fn execute(
                 ));
             }
             std::fs::create_dir_all(&dash_dir)?;
+            let subs_out = run.workdir.join(format!("{}-subs.vtt", run.slug));
+            if let Err(err) = run
+                .sidecar(
+                    "ffmpeg",
+                    &[
+                        "-y".into(),
+                        "-i".into(),
+                        av1.display().to_string(),
+                        "-map".into(),
+                        "0:s:0?".into(),
+                        subs_out.display().to_string(),
+                    ],
+                )
+                .await
+            {
+                run.handle.push_log(format!(
+                    "sin subtítulos, skip subs.vtt: {}",
+                    err.to_string().chars().take(300).collect::<String>()
+                ));
+            }
         run.sidecar(
             "ffmpeg",
             &[
@@ -760,10 +794,14 @@ async fn execute(
                 "-i".into(),
                 low.display().to_string(),
                 "-map".into(),
-                "0".into(),
+                "0:v".into(),
                 "-map".into(),
-                "1".into(),
-                "-c".into(),
+                "0:a".into(),
+                "-map".into(),
+                "1:v".into(),
+                "-c:v".into(),
+                "copy".into(),
+                "-c:a".into(),
                 "copy".into(),
                 "-f".into(),
                 "dash".into(),
@@ -773,11 +811,21 @@ async fn execute(
                 "1".into(),
                 "-use_timeline".into(),
                 "1".into(),
+                "-streaming".into(),
+                "1".into(),
+                "-hls_playlist".into(),
+                "1".into(),
+                "-adaptation_sets".into(),
+                "id=0,streams=0,2 id=1,streams=1".into(),
                 manifest.display().to_string(),
             ],
         )
         .await?;
-        patch_subs_mpd(&manifest, &dash_dir.join("subs.vtt"))?;
+        let dash_subs = dash_dir.join("subs.vtt");
+        if subs_out.exists() {
+            std::fs::rename(&subs_out, &dash_subs).ok();
+        }
+        patch_subs_mpd(&manifest, &dash_subs)?;
         run.step_done(Step::PackageDash, "DASH manifest ready");
         }
     }
