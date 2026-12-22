@@ -145,6 +145,7 @@ export function PipelinePage() {
   const [audioTrack, setAudioTrack] = useState("0");
   const [subtitleTrack, setSubtitleTrack] = useState("0");
   const chainRef = useRef({ cancelled: false });
+  const activeJobId = useRef<string | null>(null);
   const [extraCheck, setExtraCheck] = useState<{ kind: "mp4" | "transform" | "upload" | null; checking: boolean; results: WorkFileStatus[] }>({ kind: null, checking: false, results: [] });
   const [chainInfo, setChainInfo] = useState<{ index: number; total: number } | null>(null);
   const [downloadItems, setDownloadItems] = useState<
@@ -223,7 +224,8 @@ export function PipelinePage() {
     let unlistenDone: (() => void) | undefined;
     let disposed = false;
     const apply = (next: PipelineJob) => {
-      if (next.reportId === id) setJob(next);
+      // Only the job this page is running: stale concurrent jobs must not leak.
+      if (next.reportId === id && next.id === activeJobId.current) setJob(next);
     };
     void listen<PipelineJob>("pipeline://progress", (event) => apply(event.payload)).then((fn) => {
       if (disposed) fn();
@@ -284,6 +286,10 @@ export function PipelinePage() {
     const episodes = buildEpisodes();
     if (episodes.length === 0) return;
     chainRef.current.cancelled = false;
+    if (activeJobId.current) {
+      // Stop any stale job from an earlier run before starting a new one.
+      await commands.cancelJob(activeJobId.current).catch(() => {});
+    }
     setStarting(true);
     setDownloadItems(
       isSeries && episodes.length > 1
@@ -338,6 +344,7 @@ export function PipelinePage() {
             audioTrack: Number(audioTrack) || 0,
             subtitleTrack: Number(subtitleTrack) || 0,
           });
+          activeJobId.current = jobId;
           const started = await commands.getJob(jobId);
           if (started) setJob(started);
           const final = stepMajor ? await waitForDone(jobId) : started;
