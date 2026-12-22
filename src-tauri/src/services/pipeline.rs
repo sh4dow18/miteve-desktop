@@ -326,14 +326,15 @@ impl Run {
     }
 
     async fn sidecar(&self, program: &str, args: &[String]) -> Result<tauri_plugin_shell::process::Output, AppError> {
-        // Prefer the bundled sidecar; fall back to the program on PATH during
-        // development so the pipeline can run before binaries are packaged.
-        let command = match self.app.shell().sidecar(program) {
-            Ok(command) => command,
-            Err(_) => match resolve_program(program) {
-                Some(path) => self.app.shell().command(path),
-                None => self.app.shell().command(program),
-            },
+        // Prefer a real executable on disk (PATH / WinGet / known install
+        // dirs); the bundled sidecar is only used when none is found.
+        let command = match resolve_program(program) {
+            Some(path) => self.app.shell().command(path),
+            None => self
+                .app
+                .shell()
+                .sidecar(program)
+                .unwrap_or_else(|_| self.app.shell().command(program)),
         };
         let output = command
             .args(args)
