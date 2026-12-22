@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import {
   ArrowLeft,
   CalendarDays,
+  CheckCircle2,
   Database,
   Download,
   FileArchive,
@@ -94,11 +95,11 @@ const GROUPS: Group[] = [
 ];
 
 const BADGES: Record<PipelineStepStatus, { label: string; className: string }> = {
-  idle: { label: "Pendiente", className: "border-white/10 text-gray-500" },
-  running: { label: "En curso", className: "border-amber-500/40 text-amber-300" },
-  success: { label: "Completado", className: "border-emerald-500/40 text-emerald-300" },
-  error: { label: "Error", className: "border-[#e50914]/50 text-red-300" },
-  skipped: { label: "Omitido", className: "border-sky-500/40 text-sky-300" },
+  idle: { label: "PENDIENTE", className: "border-white/10 text-gray-500" },
+  running: { label: "EN CURSO", className: "border-amber-500/40 text-amber-300" },
+  success: { label: "COMPLETADO", className: "border-emerald-500/40 text-emerald-300" },
+  error: { label: "ERROR", className: "border-[#e50914]/50 text-red-300" },
+  skipped: { label: "OMITIDO", className: "border-sky-500/40 text-sky-300" },
 };
 
 const TOTAL_STEPS = 9;
@@ -131,6 +132,10 @@ export function PipelinePage() {
   const [slugPreview, setSlugPreview] = useState("");
   const [season, setSeason] = useState("1");
   const [episode, setEpisode] = useState("1");
+  const [seasonEnd, setSeasonEnd] = useState("1");
+  const [episodeEnd, setEpisodeEnd] = useState("1");
+  const chainRef = useRef({ cancelled: false });
+  const [chainInfo, setChainInfo] = useState<{ index: number; total: number } | null>(null);
   const [job, setJob] = useState<PipelineJob | null>(null);
   const [starting, setStarting] = useState(false);
   const logsRef = useRef<HTMLPreElement>(null);
@@ -225,29 +230,71 @@ export function PipelinePage() {
     : 0;
   const percent = useMemo(() => Math.round((completed / TOTAL_STEPS) * 100), [completed]);
 
-  const start = async () => {
+  const buildEpisodes = (): Array<[number, number]> => {
+    const s1 = Math.max(Number(season) || 1, 1);
+    const e1 = Math.max(Number(episode) || 1, 1);
+    const s2 = Math.max(Number(seasonEnd) || s1, 1);
+    const e2 = Math.max(Number(episodeEnd) || e1, 1);
+    if (!isSeries) return [[s1, e1]];
+    if (s2 !== s1) {
+      toast.error("Por ahora el rango debe estar dentro de la misma temporada.");
+      return [];
+    }
+    if (e2 < e1) {
+      toast.error("El capítulo final no puede ser menor que el inicial.");
+      return [];
+    }
+    const list: Array<[number, number]> = [];
+    for (let ep = e1; ep <= e2 && list.length < 500; ep += 1) list.push([s1, ep]);
+    return list;
+  };
+
+  const waitForDone = (jobId: string) =>
+    new Promise<void>((resolve) => {
+      let unlisten: (() => void) | undefined;
+      void listen<PipelineJob>("pipeline://done", (event) => {
+        if (event.payload.id !== jobId) return;
+        unlisten?.();
+        resolve();
+      }).then((fn) => {
+        unlisten = fn;
+      });
+    });
+
+  const start = async (fromStep?: string) => {
+    const episodes = buildEpisodes();
+    if (episodes.length === 0) return;
+    chainRef.current.cancelled = false;
     setStarting(true);
     try {
-      const jobId = await commands.startPipeline({
-        reportId: id,
-        tmdbId,
-        title: tmdb?.title ?? `TMDB #${tmdbId}`,
-        contentType,
-        year: tmdb?.year ?? null,
-        season: isSeries && season ? Number(season) : null,
-        episode: isSeries && episode ? Number(episode) : null,
-        customTitle: customTitle.trim() || null,
-      });
-      const started = await commands.getJob(jobId);
-      if (started) setJob(started);
+      for (const [index, [epSeason, epEpisode]] of episodes.entries()) {
+        if (chainRef.current.cancelled) break;
+        setChainInfo(episodes.length > 1 ? { index: index + 1, total: episodes.length } : null);
+        const jobId = await commands.startPipeline({
+          reportId: id,
+          tmdbId,
+          title: tmdb?.title ?? `TMDB #${tmdbId}`,
+          contentType,
+          year: tmdb?.year ?? null,
+          season: isSeries ? epSeason : null,
+          episode: isSeries ? epEpisode : null,
+          customTitle: customTitle.trim() || null,
+          fromStep: fromStep ?? null,
+        });
+        const started = await commands.getJob(jobId);
+        if (started) setJob(started);
+        if (episodes.length > 1) await waitForDone(jobId);
+      }
     } catch (err) {
       toast.error(friendlyError(err));
     } finally {
       setStarting(false);
+      setChainInfo(null);
     }
   };
 
   const cancel = async () => {
+    chainRef.current.cancelled = true;
     if (!job) return;
     try {
       await commands.cancelJob(job.id);
@@ -407,7 +454,8 @@ export function PipelinePage() {
                       <p className="text-sm text-gray-500">{group.description}</p>
                     </div>
                   </div>
-                  <span className={`shrink-0 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${badge.className}`}>
+                  <span className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[10px] font-semibold tracking-wider ${badge.className}`}>
+                    <span className="h-1.5 w-1.5 rounded-full bg-current" />
                     {badge.label}
                   </span>
                 </div>
@@ -420,27 +468,60 @@ export function PipelinePage() {
                     </div>
                   ))}
                   {group.key === "download" && isSeries && (
-                    <div className="grid grid-cols-2 gap-3 pt-1">
-                      <label className="text-[11px] font-semibold uppercase tracking-[0.18em] text-gray-400">
-                        Temporada
-                        <input
-                          value={season}
-                          onChange={(event) => setSeason(event.target.value)}
-                          inputMode="numeric"
-                          className="mt-1.5 w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm normal-case tracking-normal text-white outline-none focus:border-[#e50914]/60"
-                        />
-                      </label>
-                      <label className="text-[11px] font-semibold uppercase tracking-[0.18em] text-gray-400">
-                        Episodio
-                        <input
-                          value={episode}
-                          onChange={(event) => setEpisode(event.target.value)}
-                          inputMode="numeric"
-                          className="mt-1.5 w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm normal-case tracking-normal text-white outline-none focus:border-[#e50914]/60"
-                        />
-                      </label>
+                    <div className="grid grid-cols-4 gap-3 pt-1">
+                      {(
+                        [
+                          ["Temp. inicial", season, setSeason],
+                          ["Cap. inicial", episode, setEpisode],
+                          ["Temp. final", seasonEnd, setSeasonEnd],
+                          ["Cap. final", episodeEnd, setEpisodeEnd],
+                        ] as const
+                      ).map(([label, value, setValue]) => (
+                        <label
+                          key={label}
+                          className="text-[11px] font-semibold uppercase tracking-[0.18em] text-gray-400"
+                        >
+                          {label}
+                          <input
+                            value={value}
+                            onChange={(event) => setValue(event.target.value)}
+                            inputMode="numeric"
+                            className="mt-1.5 w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm normal-case tracking-normal text-white outline-none focus:border-[#e50914]/60"
+                          />
+                        </label>
+                      ))}
                     </div>
                   )}
+                  {chainInfo && (
+                    <p className="text-[11px] text-amber-300">
+                      Procesando episodio {chainInfo.index} de {chainInfo.total}…
+                    </p>
+                  )}
+                  {group.key === "download" && (
+                    <p className="font-mono text-[11px] text-gray-500">
+                      Esperado: 1 archivo (
+                      {slugPreview || "slug"}
+                      {isSeries ? `/season-${season}/episode-${episode}` : ""}.rar)
+                    </p>
+                  )}
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <button
+                      onClick={() => void start(group.steps[0])}
+                      disabled={starting || running || !tmdbId}
+                      className="inline-flex items-center gap-2 rounded-lg bg-white px-4 py-1.5 text-sm font-semibold text-black hover:bg-gray-200 disabled:opacity-50"
+                    >
+                      <Play className="h-3.5 w-3.5" /> Iniciar
+                    </button>
+                    {group.key === "download" && (
+                      <button
+                        onClick={() => void start("decompress")}
+                        disabled={starting || running}
+                        className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-1.5 text-sm font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5" /> Ya tengo los archivos — Continuar
+                      </button>
+                    )}
+                  </div>
                 </div>
               </section>
             );

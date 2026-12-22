@@ -201,6 +201,8 @@ pub struct StartPipelineInput {
     pub season: Option<u32>,
     pub episode: Option<u32>,
     pub custom_title: Option<String>,
+    #[serde(default)]
+    pub from_step: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -266,17 +268,37 @@ struct Run {
     series: bool,
     media: Option<PathBuf>,
     scrape: Option<ScrapeResult>,
+    skip_before: usize,
+}
+
+fn step_id(step: &Step) -> &'static str {
+    match step {
+        Step::Scrape => "scrape",
+        Step::Download => "download",
+        Step::Decompress => "decompress",
+        Step::Transcode1080 => "transcode1080",
+        Step::Transcode360 => "transcode360",
+        Step::PackageDash => "packageDash",
+        Step::Verify => "verify",
+        Step::Upload => "upload",
+        Step::Register => "register",
+    }
 }
 
 impl Run {
-    fn step_start(&self, step: Step, message: impl Into<String>) -> Result<(), AppError> {
+    fn step_start(&self, step: Step, message: impl Into<String>) -> Result<bool, AppError> {
         if self.handle.is_cancelled() {
             return Err(AppError::Network("cancelled".into()));
+        }
+        if Step::ALL.iter().position(|candidate| candidate == &step).unwrap_or(0) < self.skip_before {
+            self.handle.set_step(step, StepStatusKind::Skipped, Some("omitido".into()));
+            emit(&self.app, &self.handle);
+            return Ok(false);
         }
         self.handle.set_step(step, StepStatusKind::Running, None);
         self.handle.push_log(format!("[{step:?}] {}", message.into()));
         emit(&self.app, &self.handle);
-        Ok(())
+        Ok(true)
     }
 
     fn step_done(&self, step: Step, message: impl Into<String>) {
@@ -332,6 +354,25 @@ fn archive_name(download_url: &str, slug: &str, series: bool, season: Option<u32
     }
 }
 
+fn find_archive(dir: &Path) -> Option<PathBuf> {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+            if matches!(ext.as_str(), "rar" | "zip" | "7z") {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
 fn find_media(dir: &Path) -> Option<PathBuf> {
     let mut best: Option<PathBuf> = None;
     let mut best_size = 0;
@@ -384,7 +425,13 @@ async fn execute(
         .path()
         .app_data_dir()
         .map_err(|e| AppError::Config(format!("cannot resolve app data dir: {e}")))?;
-    let workdir = app_data.join("work").join(input.report_id.to_string());
+    let mut workdir = app_data.join("work").join(input.report_id.to_string());
+    // Series run one job per episode: keep each episode's artifacts apart.
+    if let (Some(season), Some(episode)) = (input.season, input.episode) {
+        workdir = workdir
+            .join(format!("season-{season}"))
+            .join(format!("episode-{episode}"));
+    }
     std::fs::create_dir_all(&workdir)?;
 
     let series = tmdb::is_series(&input.content_type);
@@ -406,91 +453,103 @@ async fn execute(
         series,
         media: None,
         scrape: None,
+        skip_before: input
+            .from_step
+            .as_deref()
+            .and_then(|id| Step::ALL.iter().position(|step| step_id(step) == id))
+            .unwrap_or(0),
     };
 
     // 1. Scrape
-    run.step_start(Step::Scrape, "searching sources")?;
-    let source = scrape::find_source(
-        &run.config,
-        &ScrapeInput {
-            tmdb_id: run.input.tmdb_id,
-            title: run.input.title.clone(),
-            year: run.input.year.clone(),
-            content_type: run.input.content_type.clone(),
-            season: run.input.season,
-            episode: run.input.episode,
-        },
-    )
-    .await?;
-    run.handle.push_log(format!("source: {} -> {}", source.provider, source.page_url));
-    run.step_done(Step::Scrape, format!("provider {}", source.provider));
-    run.scrape = Some(source);
+    if run.step_start(Step::Scrape, "searching sources")? {
+        let source = scrape::find_source(
+            &run.config,
+            &ScrapeInput {
+                tmdb_id: run.input.tmdb_id,
+                title: run.input.title.clone(),
+                year: run.input.year.clone(),
+                content_type: run.input.content_type.clone(),
+                season: run.input.season,
+                episode: run.input.episode,
+            },
+        )
+        .await?;
+        run.handle.push_log(format!("source: {} -> {}", source.provider, source.page_url));
+        run.step_done(Step::Scrape, format!("provider {}", source.provider));
+        run.scrape = Some(source);
+    }
 
     // 2. Download
-    run.step_start(Step::Download, "downloading archive")?;
     let url = run.scrape.as_ref().map(|s| s.download_url.clone()).unwrap_or_default();
     let dest = run.workdir.join(archive_name(&url, &run.slug, run.series, run.input.season, run.input.episode));
-    if dest.exists() {
-        run.step_skip(Step::Download, format!("already present: {}", dest.display()));
-    } else {
-        let report = download::download_to_file(&url, &dest).await?;
-        run.handle.push_log(format!("downloaded {} bytes", report.bytes));
-        run.step_done(Step::Download, format!("{} bytes", report.bytes));
+    if run.step_start(Step::Download, "downloading archive")? {
+        if dest.exists() {
+            run.step_skip(Step::Download, format!("already present: {}", dest.display()));
+        } else if url.is_empty() {
+            return Err(AppError::NotFound("no source URL: run the Scrape step first".into()));
+        } else {
+            let report = download::download_to_file(&url, &dest).await?;
+            run.handle.push_log(format!("downloaded {} bytes", report.bytes));
+            run.step_done(Step::Download, format!("{} bytes", report.bytes));
+        }
     }
 
     // 3. Decompress
-    run.step_start(Step::Decompress, "extracting archive")?;
-    let ext = dest.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-    if matches!(ext.as_str(), "mp4" | "mkv" | "avi" | "webm") {
-        run.media = Some(dest.clone());
-        run.step_skip(Step::Decompress, "the source is already a media file");
-    } else {
-        let extract_dir = run.workdir.join("extracted");
-        std::fs::create_dir_all(&extract_dir)?;
-        let unrar = run
-            .sidecar(
-                "unrar",
-                &[
-                    "x".into(),
-                    "-pcc".into(),
-                    "-o+".into(),
-                    dest.display().to_string(),
-                    format!("{}\\", extract_dir.display()),
-                ],
-            )
-            .await;
-        if unrar.is_err() {
-            run.handle.push_log("unrar not available, trying 7z");
-            run.sidecar(
-                "7z",
-                &[
-                    "x".into(),
-                    "-pcc".into(),
-                    "-y".into(),
-                    format!("-o{}", extract_dir.display()),
-                    dest.display().to_string(),
-                ],
-            )
-            .await?;
+    if run.step_start(Step::Decompress, "extracting archive")? {
+        let archive = if dest.exists() { dest.clone() } else { find_archive(&run.workdir).unwrap_or(dest.clone()) };
+        let ext = archive.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        if matches!(ext.as_str(), "mp4" | "mkv" | "avi" | "webm") {
+            run.media = Some(archive.clone());
+            run.step_skip(Step::Decompress, "the source is already a media file");
+        } else {
+            let extract_dir = run.workdir.join("extracted");
+            std::fs::create_dir_all(&extract_dir)?;
+            let unrar = run
+                .sidecar(
+                    "unrar",
+                    &[
+                        "x".into(),
+                        "-pcc".into(),
+                        "-o+".into(),
+                        archive.display().to_string(),
+                        format!("{}\\", extract_dir.display()),
+                    ],
+                )
+                .await;
+            if unrar.is_err() {
+                run.handle.push_log("unrar not available, trying 7z");
+                run.sidecar(
+                    "7z",
+                    &[
+                        "x".into(),
+                        "-pcc".into(),
+                        "-y".into(),
+                        format!("-o{}", extract_dir.display()),
+                        archive.display().to_string(),
+                    ],
+                )
+                .await?;
+            }
+            let media = find_media(&extract_dir)
+                .ok_or_else(|| AppError::NotFound("no media file inside the archive".into()))?;
+            run.handle.push_log(format!("extracted: {}", media.display()));
+            run.media = Some(media);
+            run.step_done(Step::Decompress, "archive extracted");
         }
-        let media = find_media(&extract_dir)
-            .ok_or_else(|| AppError::NotFound("no media file inside the archive".into()))?;
-        run.handle.push_log(format!("extracted: {}", media.display()));
-        run.media = Some(media);
-        run.step_done(Step::Decompress, "archive extracted");
     }
-    let media = run
-        .media
-        .clone()
-        .ok_or_else(|| AppError::NotFound("no media file to transform".into()))?;
 
     // 4. Transcode 1080p
     let av1 = run.workdir.join(format!("{}-av1.mkv", run.slug));
-    run.step_start(Step::Transcode1080, "transcoding 1080p (AV1)")?;
-    if av1.exists() {
-        run.step_skip(Step::Transcode1080, "already transcoded");
-    } else {
-        run.sidecar(
+    if run.step_start(Step::Transcode1080, "transcoding 1080p (AV1)")? {
+        if av1.exists() {
+            run.step_skip(Step::Transcode1080, "already transcoded");
+        } else {
+            let media = run
+                .media
+                .clone()
+                .or_else(|| find_media(&run.workdir))
+                .ok_or_else(|| AppError::NotFound("no media file to transform".into()))?;
+            run.sidecar(
             "ffmpeg",
             &[
                 "-y".into(),
@@ -515,15 +574,21 @@ async fn execute(
         )
         .await?;
         run.step_done(Step::Transcode1080, "1080p variant ready");
+        }
     }
 
     // 5. Transcode 360p
     let low = run.workdir.join(format!("{}-low.mkv", run.slug));
-    run.step_start(Step::Transcode360, "transcoding 360p")?;
-    if low.exists() {
-        run.step_skip(Step::Transcode360, "already transcoded");
-    } else {
-        run.sidecar(
+    if run.step_start(Step::Transcode360, "transcoding 360p")? {
+        if low.exists() {
+            run.step_skip(Step::Transcode360, "already transcoded");
+        } else {
+            let media = run
+                .media
+                .clone()
+                .or_else(|| find_media(&run.workdir))
+                .ok_or_else(|| AppError::NotFound("no media file to transform".into()))?;
+            run.sidecar(
             "ffmpeg",
             &[
                 "-y".into(),
@@ -548,16 +613,22 @@ async fn execute(
         )
         .await?;
         run.step_done(Step::Transcode360, "360p variant ready");
+        }
     }
 
     // 6. Package DASH
     let dash_dir = run.workdir.join(&run.slug);
     let manifest = dash_dir.join("manifest.mpd");
-    run.step_start(Step::PackageDash, "packaging DASH")?;
-    if manifest.exists() {
-        run.step_skip(Step::PackageDash, "manifest already exists");
-    } else {
-        std::fs::create_dir_all(&dash_dir)?;
+    if run.step_start(Step::PackageDash, "packaging DASH")? {
+        if manifest.exists() {
+            run.step_skip(Step::PackageDash, "manifest already exists");
+        } else {
+            if !av1.exists() || !low.exists() {
+                return Err(AppError::NotFound(
+                    "transcoded variants missing: run the transform steps first".into(),
+                ));
+            }
+            std::fs::create_dir_all(&dash_dir)?;
         run.sidecar(
             "ffmpeg",
             &[
@@ -586,40 +657,44 @@ async fn execute(
         .await?;
         patch_subs_mpd(&manifest, &dash_dir.join("subs.vtt"))?;
         run.step_done(Step::PackageDash, "DASH manifest ready");
+        }
     }
 
     // 7. Verify (local layout)
-    run.step_start(Step::Verify, "verifying local output")?;
-    if !manifest.exists() {
-        return Err(AppError::NotFound("manifest.mpd missing after packaging".into()));
+    if run.step_start(Step::Verify, "verifying local output")? {
+        if !manifest.exists() {
+            return Err(AppError::NotFound("manifest.mpd missing after packaging".into()));
+        }
+        run.step_done(Step::Verify, "local DASH layout is complete");
     }
-    run.step_done(Step::Verify, "local DASH layout is complete");
 
     // 8. Upload (direct SFTP to the streaming server, same layout as miteve-api)
-    run.step_start(Step::Upload, "uploading to the server")?;
     let api = ApiClient::with_session(&run.config)?;
-    let remote_rel = if run.series {
-        format!("{}/season-{}/episode-{}", run.slug, run.input.season.unwrap_or(1), run.input.episode.unwrap_or(1))
-    } else {
-        run.slug.clone()
-    };
-    let dash_dir = run.workdir.join(&run.slug);
-    let upload_config = run.config.clone();
-    let report = tauri::async_runtime::spawn_blocking(move || {
-        super::upload::upload_dir(&upload_config, &dash_dir, &remote_rel)
-    })
-    .await
-    .map_err(|e| AppError::Network(format!("upload task failed: {e}")))??;
-    run.handle.push_log(format!(
-        "uploaded {} files ({} bytes) to {}",
-        report.files, report.bytes, report.remote_path
-    ));
-    run.step_done(Step::Upload, "uploaded");
+    if run.step_start(Step::Upload, "uploading to the server")? {
+        let remote_rel = if run.series {
+            format!("{}/season-{}/episode-{}", run.slug, run.input.season.unwrap_or(1), run.input.episode.unwrap_or(1))
+        } else {
+            run.slug.clone()
+        };
+        let dash_dir = run.workdir.join(&run.slug);
+        let upload_config = run.config.clone();
+        let report = tauri::async_runtime::spawn_blocking(move || {
+            super::upload::upload_dir(&upload_config, &dash_dir, &remote_rel)
+        })
+        .await
+        .map_err(|e| AppError::Network(format!("upload task failed: {e}")))??;
+        run.handle.push_log(format!(
+            "uploaded {} files ({} bytes) to {}",
+            report.files, report.bytes, report.remote_path
+        ));
+        run.step_done(Step::Upload, "uploaded");
+    }
 
     // 9. Register (content + seasons + suggestion status)
-    run.step_start(Step::Register, "registering content")?;
-    register(&api, &run).await?;
-    run.step_done(Step::Register, "content registered");
+    if run.step_start(Step::Register, "registering content")? {
+        register(&api, &run).await?;
+        run.step_done(Step::Register, "content registered");
+    }
     Ok(())
 }
 
