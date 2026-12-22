@@ -330,7 +330,10 @@ impl Run {
         // development so the pipeline can run before binaries are packaged.
         let command = match self.app.shell().sidecar(program) {
             Ok(command) => command,
-            Err(_) => self.app.shell().command(program),
+            Err(_) => match resolve_program(program) {
+                Some(path) => self.app.shell().command(path),
+                None => self.app.shell().command(program),
+            },
         };
         let output = command
             .args(args)
@@ -491,6 +494,38 @@ pub fn workdir_for(
             .join(format!("episode-{episode}"));
     }
     workdir
+}
+
+/// Locates an external program for dev runs: PATH first (with .exe), then the
+/// WinGet links directory and the well-known 7-Zip install dir, because new
+/// installs are not visible to an already-running app process.
+fn resolve_program(program: &str) -> Option<String> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&path) {
+        for candidate in [dir.join(program), dir.join(format!("{program}.exe"))] {
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().to_string());
+            }
+        }
+    }
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(
+            std::path::PathBuf::from(local)
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Links")
+                .join(format!("{program}.exe")),
+        );
+    }
+    if program == "7z" {
+        candidates.push("C:\\Program Files\\7-Zip\\7z.exe".into());
+        candidates.push("C:\\Program Files (x86)\\7-Zip\\7z.exe".into());
+    }
+    candidates
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+        .map(|candidate| candidate.to_string_lossy().to_string())
 }
 
 fn archive_name(download_url: &str, slug: &str, series: bool, season: Option<u32>, episode: Option<u32>) -> PathBuf {
