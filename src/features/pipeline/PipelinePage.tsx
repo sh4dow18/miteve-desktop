@@ -142,6 +142,8 @@ export function PipelinePage() {
   const [episode, setEpisode] = useState("1");
   const [seasonEnd, setSeasonEnd] = useState("1");
   const [episodeEnd, setEpisodeEnd] = useState("1");
+  const [audioTrack, setAudioTrack] = useState("0");
+  const [subtitleTrack, setSubtitleTrack] = useState("0");
   const chainRef = useRef({ cancelled: false });
   const [chainInfo, setChainInfo] = useState<{ index: number; total: number } | null>(null);
   const [downloadItems, setDownloadItems] = useState<
@@ -310,6 +312,8 @@ export function PipelinePage() {
           episode: isSeries ? epEpisode : null,
           customTitle: customTitle.trim() || null,
           fromStep: fromStep ?? null,
+          audioTrack: Number(audioTrack) || 0,
+          subtitleTrack: Number(subtitleTrack) || 0,
         });
         const started = await commands.getJob(jobId);
         if (started) setJob(started);
@@ -537,6 +541,30 @@ export function PipelinePage() {
 
                 <div className="mt-4 space-y-2 text-xs text-gray-400">
                   <div className="rounded-lg border border-white/10 px-3 py-2">{group.note}</div>
+                  {group.key === "transform" && (
+                    <div className="grid grid-cols-2 gap-3">
+                      <label className="block text-[11px] font-semibold uppercase tracking-[0.15em] text-gray-400">
+                        Audio track (solo 1080p)
+                        <input
+                          type="number"
+                          min={0}
+                          value={audioTrack}
+                          onChange={(event) => setAudioTrack(event.target.value)}
+                          className="mt-2 w-full rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-sm text-white outline-none focus:border-[#e50914]/60"
+                        />
+                      </label>
+                      <label className="block text-[11px] font-semibold uppercase tracking-[0.15em] text-gray-400">
+                        Subtitle track (solo 1080p)
+                        <input
+                          type="number"
+                          min={0}
+                          value={subtitleTrack}
+                          onChange={(event) => setSubtitleTrack(event.target.value)}
+                          className="mt-2 w-full rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-sm text-white outline-none focus:border-[#e50914]/60"
+                        />
+                      </label>
+                    </div>
+                  )}
                   {messages.map((stepState) => (
                     <div key={stepState!.step} className="rounded-lg border border-white/10 px-3 py-2 text-gray-500">
                       {String(stepState!.step)}: {stepState!.message}

@@ -203,6 +203,10 @@ pub struct StartPipelineInput {
     pub custom_title: Option<String>,
     #[serde(default)]
     pub from_step: Option<String>,
+    #[serde(default)]
+    pub audio_track: Option<u32>,
+    #[serde(default)]
+    pub subtitle_track: Option<u32>,
 }
 
 #[derive(Clone, Serialize)]
@@ -679,9 +683,9 @@ async fn execute(
                 "-map".into(),
                 "0:v:0".into(),
                 "-map".into(),
-                "0:a:0?".into(),
+                format!("0:a:{}?", run.input.audio_track.unwrap_or(0)),
                 "-map".into(),
-                "0:s:0?".into(),
+                format!("0:s:{}?", run.input.subtitle_track.unwrap_or(0)),
                 "-vf".into(),
                 "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1".into(),
                 "-c:v".into(),
