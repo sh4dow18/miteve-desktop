@@ -332,7 +332,7 @@ impl Run {
             let tail: String = stderr.chars().rev().take(600).collect::<Vec<_>>().into_iter().rev().collect();
             return Err(AppError::Unavailable(format!("{program} exited with an error: {tail}")));
         }
-        if program == "ffmpeg" {
+        if !output.stdout.is_empty() || !output.stderr.is_empty() {
             let mut text = String::from_utf8_lossy(&output.stdout).to_string();
             text.push_str(&String::from_utf8_lossy(&output.stderr));
             let text = text.trim();
@@ -341,7 +341,7 @@ impl Run {
                     .chars()
                     .skip(text.chars().count().saturating_sub(4000))
                     .collect();
-                self.handle.push_log(format!("[ffmpeg] {tail}"));
+                self.handle.push_log(format!("[{program}] {tail}"));
             }
         }
         Ok(output)
