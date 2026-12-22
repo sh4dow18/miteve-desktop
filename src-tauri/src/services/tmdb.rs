@@ -114,6 +114,68 @@ pub async fn fetch_details(
     Ok(details)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TmdbEpisode {
+    pub title: String,
+    pub overview: String,
+    pub still_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TmdbSeasonRaw {
+    episodes: Option<Vec<TmdbEpisodeRaw>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TmdbEpisodeRaw {
+    episode_number: Option<u32>,
+    name: Option<String>,
+    overview: Option<String>,
+    still_path: Option<String>,
+}
+
+/// Episode metadata (title, overview, still) from a TV season, used when
+/// registering episodes in the API.
+pub async fn fetch_episode(
+    config: &AppConfig,
+    tmdb_id: i64,
+    season: u32,
+    episode: u32,
+) -> Result<Option<TmdbEpisode>, AppError> {
+    let key = config
+        .tmdb_api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .ok_or_else(|| AppError::Config("TMDB API key is not configured".into()))?;
+
+    let response = reqwest::Client::new()
+        .get(format!("{TMDB_API}/tv/{tmdb_id}/season/{season}"))
+        .query(&[("api_key", key), ("language", "es-MX")])
+        .send()
+        .await
+        .map_err(|e| AppError::Network(e.to_string()))?;
+    if !response.status().is_success() {
+        return Err(AppError::Unavailable(format!("TMDB HTTP {}", response.status())));
+    }
+    let raw: TmdbSeasonRaw = response
+        .json()
+        .await
+        .map_err(|e| AppError::Network(format!("invalid TMDB response: {e}")))?;
+
+    Ok(raw
+        .episodes
+        .unwrap_or_default()
+        .into_iter()
+        .find(|item| item.episode_number == Some(episode))
+        .map(|item| TmdbEpisode {
+            title: item.name.unwrap_or_default(),
+            overview: item.overview.unwrap_or_default(),
+            still_url: item.still_path.map(|path| format!("{IMAGE_BASE}/w300{path}")),
+        }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

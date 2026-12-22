@@ -509,7 +509,10 @@ export function PipelinePage() {
               <div className="mt-2 h-1.5 rounded-full bg-white/10">
                 <div className="h-full rounded-full bg-accent transition-all" style={{ width: `${percent}%` }} />
               </div>
-              <p className="mt-2 text-xs text-gray-500">{completed} de {TOTAL_STEPS} pasos completados</p>
+              <p className="mt-2 text-xs text-gray-500">
+                {completed} de {TOTAL_STEPS} pasos completados
+                {completed === TOTAL_STEPS && <span className="ml-2 text-emerald-400">✨ Listo</span>}
+              </p>
             </div>
           </div>
         </section>

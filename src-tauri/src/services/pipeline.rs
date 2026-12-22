@@ -926,6 +926,29 @@ async fn register(api: &ApiClient, run: &Run) -> Result<(), AppError> {
     if run.series {
         let season_number = run.input.season.unwrap_or(1) as i32;
         let episode_number = run.input.episode.unwrap_or(1) as i32;
+        let tmdb_episode = tmdb::fetch_episode(
+            &run.config,
+            run.input.tmdb_id,
+            season_number as u32,
+            episode_number as u32,
+        )
+        .await
+        .ok()
+        .flatten();
+        let (episode_title, episode_description, episode_cover) = match tmdb_episode {
+            Some(episode) => (
+                episode.title,
+                episode.overview,
+                episode
+                    .still_url
+                    .unwrap_or_else(|| details.backdrop_url.clone().unwrap_or_default()),
+            ),
+            None => (
+                format!("Episodio {episode_number}"),
+                String::new(),
+                details.backdrop_url.clone().unwrap_or_default(),
+            ),
+        };
         let seasons = api
             .add_seasons(
                 &content_id,
@@ -934,9 +957,9 @@ async fn register(api: &ApiClient, run: &Run) -> Result<(), AppError> {
                     coming_soon: false,
                     episodes_list: vec![super::models::EpisodeRequest {
                         episode_number,
-                        title: format!("Episodio {episode_number}"),
-                        description: String::new(),
-                        cover: details.backdrop_url.clone().unwrap_or_default(),
+                        title: episode_title,
+                        description: episode_description,
+                        cover: episode_cover,
                     }],
                 },
             )
