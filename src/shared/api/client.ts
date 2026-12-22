@@ -86,4 +86,6 @@ export const commands = {
     episode: number | null,
     filenames: string[],
   ) => invoke<WorkFileStatus[]>("check_work_files", { reportId, season, episode, filenames }),
+  checkRemotePath: (remoteRel: string, isDir: boolean) =>
+    invoke<boolean>("check_remote_path", { remoteRel, isDir }),
 };

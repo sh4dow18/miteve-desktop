@@ -145,7 +145,7 @@ export function PipelinePage() {
   const [audioTrack, setAudioTrack] = useState("0");
   const [subtitleTrack, setSubtitleTrack] = useState("0");
   const chainRef = useRef({ cancelled: false });
-  const [extraCheck, setExtraCheck] = useState<{ kind: "mp4" | "transform" | null; checking: boolean; results: WorkFileStatus[] }>({ kind: null, checking: false, results: [] });
+  const [extraCheck, setExtraCheck] = useState<{ kind: "mp4" | "transform" | "upload" | null; checking: boolean; results: WorkFileStatus[] }>({ kind: null, checking: false, results: [] });
   const [chainInfo, setChainInfo] = useState<{ index: number; total: number } | null>(null);
   const [downloadItems, setDownloadItems] = useState<
     Array<{
@@ -354,13 +354,21 @@ export function PipelinePage() {
     }
   };
 
-  const verifyExtra = async (kind: "mp4" | "transform") => {
+  const verifyExtra = async (kind: "mp4" | "transform" | "upload") => {
     const episodes = buildEpisodes();
     if (episodes.length === 0) return;
     setExtraCheck({ kind, checking: true, results: [] });
     try {
       const results: WorkFileStatus[] = [];
       for (const [epSeason, epEpisode] of episodes) {
+        if (kind === "upload") {
+          const remoteRel = isSeries
+            ? `${slugPreview || "slug"}/season-${epSeason}/episode-${epEpisode}/manifest.mpd`
+            : `${slugPreview || "slug"}/manifest.mpd`;
+          const exists = await commands.checkRemotePath(remoteRel, false);
+          results.push({ filename: remoteRel, exists, size: 0 });
+          continue;
+        }
         const filenames =
           kind === "mp4"
             ? isSeries
@@ -791,6 +799,40 @@ export function PipelinePage() {
                           className={`h-3 w-3 ${extraCheck.kind === "transform" && extraCheck.checking ? "animate-spin" : ""}`}
                         />
                         Verificar transformados
+                      </button>
+                    </div>
+                  )}
+                  {group.key === "upload" && (
+                    <div className="flex flex-wrap items-center gap-3 rounded-lg border border-white/10 bg-white/[0.02] px-3 py-2 text-[11px] text-gray-400">
+                      <UploadCloud className="h-4 w-4 shrink-0 text-teal-300" />
+                      {extraCheck.kind === "upload" && extraCheck.checking ? (
+                        <span className="text-teal-300">Verificando subida remota...</span>
+                      ) : extraCheck.kind === "upload" && extraCheck.results.length > 0 ? (
+                        <span
+                          className={
+                            extraCheck.results.every((item) => item.exists)
+                              ? "text-emerald-300"
+                              : "text-teal-300"
+                          }
+                        >
+                          {extraCheck.results.filter((item) => item.exists).length}/
+                          {extraCheck.results.length} manifests en remoto
+                          {extraCheck.results.every((item) => item.exists)
+                            ? " — Subida verificada"
+                            : ""}
+                        </span>
+                      ) : (
+                        <span>Verifica si manifest.mpd ya está en el servidor de streaming</span>
+                      )}
+                      <button
+                        onClick={() => void verifyExtra("upload")}
+                        disabled={extraCheck.checking || running || !tmdbId}
+                        className="ml-auto inline-flex items-center gap-1.5 rounded-md border border-white/10 px-2.5 py-1 text-[11px] text-gray-300 hover:bg-white/5 disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`h-3 w-3 ${extraCheck.kind === "upload" && extraCheck.checking ? "animate-spin" : ""}`}
+                        />
+                        Verificar subida
                       </button>
                     </div>
                   )}

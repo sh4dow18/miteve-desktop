@@ -237,3 +237,29 @@ pub fn upload_dir(
         bytes,
     })
 }
+
+/// Checks whether a path exists on the streaming server (`test -f` / `test -d`).
+pub fn remote_path_exists(
+    config: &AppConfig,
+    remote_rel: &str,
+    is_dir: bool,
+) -> Result<bool, AppError> {
+    let session = connect(config)?;
+    let remote_root = config
+        .remote_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_REMOTE_ROOT)
+        .trim_end_matches('/');
+    let path = format!("{remote_root}/{}", remote_rel.trim_start_matches('/'));
+    let flag = if is_dir { "-d" } else { "-f" };
+    let output = exec(
+        &session,
+        &format!(
+            "test {flag} \"{}\" && echo EXISTS || echo MISSING",
+            path.replace('"', "\\\"")
+        ),
+    )?;
+    Ok(output.contains("EXISTS"))
+}

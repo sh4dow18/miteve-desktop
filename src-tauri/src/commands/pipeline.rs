@@ -3,6 +3,7 @@ use tauri::{AppHandle, Manager, State};
 use crate::services::{
     config::ConfigState,
     pipeline::{workdir_for, JobRegistry, PipelineJob, StartPipelineInput},
+    upload,
 };
 
 #[tauri::command]
@@ -75,4 +76,19 @@ pub fn check_work_files(
             }
         })
         .collect())
+}
+
+#[tauri::command]
+pub async fn check_remote_path(
+    config: State<'_, ConfigState>,
+    remote_rel: String,
+    is_dir: bool,
+) -> Result<bool, String> {
+    let snapshot = config.snapshot()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        upload::remote_path_exists(&snapshot, &remote_rel, is_dir)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(Into::into)
 }

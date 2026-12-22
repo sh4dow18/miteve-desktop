@@ -46,7 +46,8 @@ pub fn run() {
             commands::pipeline::get_job,
             commands::pipeline::list_jobs,
             commands::pipeline::cancel_job,
-            commands::pipeline::check_work_files
+            commands::pipeline::check_work_files,
+            commands::pipeline::check_remote_path
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
