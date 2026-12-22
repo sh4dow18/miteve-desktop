@@ -343,6 +343,14 @@ export function PipelinePage() {
     }
   };
 
+  const reset = () => {
+    setJob(null);
+    setDownloadItems([]);
+    setRarCheck({ checking: false, results: [] });
+    setExtraCheck({ kind: null, checking: false, results: [] });
+    setChainInfo(null);
+  };
+
   const cancel = async () => {
     chainRef.current.cancelled = true;
     if (!job) return;
@@ -544,6 +552,13 @@ export function PipelinePage() {
             className="inline-flex items-center gap-2 rounded-xl border border-white/10 px-4 py-2 text-sm text-gray-300 hover:bg-white/5"
           >
             <RefreshCw className="h-3.5 w-3.5" /> Reintentar
+          </button>
+          <button
+            onClick={reset}
+            disabled={running}
+            className="inline-flex items-center gap-2 rounded-xl border border-white/10 px-4 py-2 text-sm text-gray-300 hover:bg-white/5 disabled:opacity-50"
+          >
+            <RotateCw className="h-3.5 w-3.5" /> Reiniciar
           </button>
           <span className="ml-auto inline-flex items-center gap-2 text-xs text-gray-500">
             <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />

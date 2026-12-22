@@ -315,7 +315,7 @@ impl Run {
         emit(&self.app, &self.handle);
     }
 
-    async fn sidecar(&self, program: &str, args: &[String]) -> Result<(), AppError> {
+    async fn sidecar(&self, program: &str, args: &[String]) -> Result<tauri_plugin_shell::process::Output, AppError> {
         // Prefer the bundled sidecar; fall back to the program on PATH during
         // development so the pipeline can run before binaries are packaged.
         let command = match self.app.shell().sidecar(program) {
@@ -332,7 +332,19 @@ impl Run {
             let tail: String = stderr.chars().rev().take(600).collect::<Vec<_>>().into_iter().rev().collect();
             return Err(AppError::Unavailable(format!("{program} exited with an error: {tail}")));
         }
-        Ok(())
+        if program == "ffmpeg" {
+            let mut text = String::from_utf8_lossy(&output.stdout).to_string();
+            text.push_str(&String::from_utf8_lossy(&output.stderr));
+            let text = text.trim();
+            if !text.is_empty() {
+                let tail: String = text
+                    .chars()
+                    .skip(text.chars().count().saturating_sub(4000))
+                    .collect();
+                self.handle.push_log(format!("[ffmpeg] {tail}"));
+            }
+        }
+        Ok(output)
     }
 }
 
