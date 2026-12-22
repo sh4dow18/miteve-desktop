@@ -1,61 +1,59 @@
-//! Direct SFTP upload of the processed DASH folders to the streaming server,
-//! using the same remote layout as miteve-api's upload service:
-//! `{remote_root}/{slug}/manifest.mpd` or `{remote_root}/{slug}/season-N/episode-E/`.
+//! Upload of processed DASH folders to the streaming server over plain SSH,
+//! mirroring what miteve-api does with `scp`/`ssh` shell commands. Instead of
+//! spawning external tools (no sshpass on Windows), the SSH channel is driven
+//! with the scp sink protocol: `scp -t <remote dir>` over an exec channel.
 
-use std::net::TcpStream;
-use std::path::Path;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use ssh2::{Session, Sftp};
+use ssh2::Session;
 
 use super::{config::AppConfig, error::AppError};
 
-const DEFAULT_PORT: u16 = 22;
 const DEFAULT_REMOTE_ROOT: &str = "/media/sh4dow-server/Miteve/stream";
-const TIMEOUT_MS: u32 = 30_000;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UploadReport {
     pub remote_path: String,
-    pub files: usize,
+    pub files: u64,
     pub bytes: u64,
 }
 
-pub fn upload_dir(
-    config: &AppConfig,
-    local_dir: &Path,
-    remote_rel: &str,
-) -> Result<UploadReport, AppError> {
+fn connect(config: &AppConfig) -> Result<Session, AppError> {
     let host = config
         .ssh_host
         .as_deref()
         .map(str::trim)
-        .filter(|host| !host.is_empty())
+        .filter(|value| !value.is_empty())
         .ok_or_else(|| AppError::Config("SSH host is not configured".into()))?;
     let user = config
         .ssh_user
         .as_deref()
         .map(str::trim)
-        .filter(|user| !user.is_empty())
+        .filter(|value| !value.is_empty())
         .ok_or_else(|| AppError::Config("SSH user is not configured".into()))?;
     let password = config
         .ssh_password
         .as_deref()
-        .filter(|password| !password.is_empty())
+        .filter(|value| !value.is_empty())
         .ok_or_else(|| AppError::Config("SSH password is not configured".into()))?;
-    let port = config.ssh_port.unwrap_or(DEFAULT_PORT);
-    let root = config
-        .remote_root
-        .as_deref()
-        .map(str::trim)
-        .filter(|root| !root.is_empty())
-        .unwrap_or(DEFAULT_REMOTE_ROOT)
-        .trim_end_matches('/');
+    let port = config.ssh_port.unwrap_or(22);
 
-    let tcp = TcpStream::connect((host, port))
-        .map_err(|e| AppError::Network(format!("cannot reach {host}:{port}: {e}")))?;
+    let address = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| AppError::Network(format!("cannot resolve {host}:{port}: {e}")))?
+        .next()
+        .ok_or_else(|| AppError::Network(format!("no address for {host}:{port}")))?;
+    let tcp = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)
+        .map_err(|e| AppError::Network(format!("cannot connect to {host}:{port}: {e}")))?;
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(120)));
+
     let mut session = Session::new().map_err(|e| AppError::Network(e.to_string()))?;
-    session.set_timeout(TIMEOUT_MS);
     session.set_tcp_stream(tcp);
     session
         .handshake()
@@ -66,61 +64,176 @@ pub fn upload_dir(
     if !session.authenticated() {
         return Err(AppError::Auth("SSH authentication failed".into()));
     }
-    let sftp = session
-        .sftp()
-        .map_err(|e| AppError::Network(format!("SFTP unavailable: {e}")))?;
-
-    let remote_base = format!("{root}/{remote_rel}");
-    ensure_dir(&sftp, &remote_base)?;
-
-    let mut files = 0usize;
-    let mut bytes = 0u64;
-    upload_tree(&sftp, local_dir, &remote_base, &mut files, &mut bytes)?;
-    Ok(UploadReport { remote_path: remote_base, files, bytes })
+    Ok(session)
 }
 
-fn ensure_dir(sftp: &Sftp, path: &str) -> Result<(), AppError> {
-    if path.is_empty() || path == "/" {
-        return Ok(());
+fn exec(session: &Session, command: &str) -> Result<String, AppError> {
+    let mut channel = session
+        .channel_session()
+        .map_err(|e| AppError::Network(e.to_string()))?;
+    channel
+        .exec(command)
+        .map_err(|e| AppError::Network(format!("cannot run remote command: {e}")))?;
+    let mut output = String::new();
+    let _ = channel.read_to_string(&mut output);
+    channel
+        .wait_close()
+        .map_err(|e| AppError::Network(e.to_string()))?;
+    let code = channel.exit_status().unwrap_or(-1);
+    if code != 0 {
+        return Err(AppError::Unavailable(format!(
+            "remote command failed ({code}): {command}\n{output}"
+        )));
     }
-    if sftp.stat(Path::new(path)).is_ok() {
-        return Ok(());
-    }
-    let parent = path.rsplit_once('/').map(|(parent, _)| parent).unwrap_or("");
-    ensure_dir(sftp, if parent.is_empty() { "/" } else { parent })?;
-    if let Err(error) = sftp.mkdir(Path::new(path), 0o755) {
-        // Another process may have created it in the meantime.
-        if sftp.stat(Path::new(path)).is_err() {
-            return Err(AppError::Network(format!("cannot create remote dir {path}: {error}")));
+    Ok(output)
+}
+
+fn ensure_dir(session: &Session, dir: &str) -> Result<(), AppError> {
+    exec(session, &format!("mkdir -p \"{}\"", dir.replace('"', "\\\""))).map(|_| ())
+}
+
+fn read_ack(channel: &mut ssh2::Channel) -> Result<(), AppError> {
+    let mut byte = [0u8; 1];
+    channel
+        .read_exact(&mut byte)
+        .map_err(|e| AppError::Network(format!("scp: no response from server: {e}")))?;
+    match byte[0] {
+        0 => Ok(()),
+        code @ (1 | 2) => {
+            let mut message = Vec::new();
+            let _ = channel.read_to_end(&mut message);
+            Err(AppError::Unavailable(format!(
+                "scp error {code}: {}",
+                String::from_utf8_lossy(&message).trim()
+            )))
         }
+        other => Err(AppError::Network(format!("scp: unexpected response byte {other}"))),
     }
-    Ok(())
 }
 
-fn upload_tree(
-    sftp: &Sftp,
-    dir: &Path,
-    remote: &str,
-    files: &mut usize,
-    bytes: &mut u64,
-) -> Result<(), AppError> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-        let remote_path = format!("{remote}/{name}");
+fn sanitize_name(name: &str) -> String {
+    name.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
+        .collect()
+}
+
+fn upload_file(session: &Session, local: &Path, remote_dir: &str) -> Result<u64, AppError> {
+    let mut file = File::open(local)?;
+    let size = file.metadata()?.len();
+    let name = sanitize_name(&local.file_name().unwrap_or_default().to_string_lossy());
+
+    let mut channel = session
+        .channel_session()
+        .map_err(|e| AppError::Network(e.to_string()))?;
+    channel
+        .exec(&format!("scp -t \"{}\"", remote_dir.replace('"', "\\\"")))
+        .map_err(|e| AppError::Network(format!("cannot start scp: {e}")))?;
+    read_ack(&mut channel)?;
+
+    channel
+        .write_all(format!("C0644 {size} {name}\n").as_bytes())
+        .map_err(|e| AppError::Network(e.to_string()))?;
+    read_ack(&mut channel)?;
+
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        channel
+            .write_all(&buffer[..read])
+            .map_err(|e| AppError::Network(e.to_string()))?;
+    }
+    channel
+        .write_all(&[0u8])
+        .map_err(|e| AppError::Network(e.to_string()))?;
+    read_ack(&mut channel)?;
+
+    channel
+        .send_eof()
+        .map_err(|e| AppError::Network(e.to_string()))?;
+    channel
+        .wait_close()
+        .map_err(|e| AppError::Network(e.to_string()))?;
+    let code = channel.exit_status().unwrap_or(-1);
+    if code != 0 {
+        return Err(AppError::Unavailable(format!("scp exited with code {code}")));
+    }
+    Ok(size)
+}
+
+fn collect_files(root: &Path, current: &Path, out: &mut Vec<PathBuf>) -> Result<(), AppError> {
+    for entry in std::fs::read_dir(current)? {
+        let path = entry?.path();
         if path.is_dir() {
-            ensure_dir(sftp, &remote_path)?;
-            upload_tree(sftp, &path, &remote_path, files, bytes)?;
+            collect_files(root, &path, out)?;
         } else {
-            let mut local = std::fs::File::open(&path)?;
-            let mut remote_file = sftp.create(Path::new(&remote_path)).map_err(|e| {
-                AppError::Network(format!("cannot create remote file {remote_path}: {e}"))
-            })?;
-            let copied = std::io::copy(&mut local, &mut remote_file)?;
-            *files += 1;
-            *bytes += copied;
+            out.push(path);
         }
     }
     Ok(())
+}
+
+fn sanitize_rel(rel: &str) -> Result<String, AppError> {
+    let trimmed = rel.trim().trim_matches('/');
+    if trimmed.is_empty() || trimmed.contains('\\') || trimmed.contains("..") {
+        return Err(AppError::Config(format!("invalid remote path: {rel}")));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Uploads every file under `local_dir` into `{remote_root}/{remote_rel}/`,
+/// recreating the local folder structure.
+pub fn upload_dir(
+    config: &AppConfig,
+    local_dir: &Path,
+    remote_rel: &str,
+) -> Result<UploadReport, AppError> {
+    if !local_dir.is_dir() {
+        return Err(AppError::NotFound(format!(
+            "nothing to upload at {}",
+            local_dir.display()
+        )));
+    }
+    let rel = sanitize_rel(remote_rel)?;
+    let remote_root = config
+        .remote_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_REMOTE_ROOT)
+        .trim_end_matches('/')
+        .to_string();
+    let remote_base = format!("{remote_root}/{rel}");
+
+    let session = connect(config)?;
+
+    let mut files = Vec::new();
+    collect_files(local_dir, local_dir, &mut files)?;
+    if files.is_empty() {
+        return Err(AppError::NotFound("no files to upload".into()));
+    }
+
+    let mut bytes = 0u64;
+    for file in &files {
+        let parent_rel = file
+            .parent()
+            .and_then(|parent| parent.strip_prefix(local_dir).ok())
+            .map(|parent| parent.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        let remote_dir = if parent_rel.is_empty() {
+            remote_base.clone()
+        } else {
+            format!("{remote_base}/{parent_rel}")
+        };
+        ensure_dir(&session, &remote_dir)?;
+        bytes += upload_file(&session, file, &remote_dir)?;
+    }
+
+    Ok(UploadReport {
+        remote_path: remote_base,
+        files: files.len() as u64,
+        bytes,
+    })
 }
