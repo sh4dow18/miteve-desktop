@@ -593,10 +593,20 @@ export function PipelinePage() {
                     </div>
                   </div>
                   <span className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[10px] font-semibold tracking-wider ${badge.className}`}>
-                    <span className="h-1.5 w-1.5 rounded-full bg-current" />
+                    {state === "running" ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <span className="h-1.5 w-1.5 rounded-full bg-current" />
+                    )}
                     {badge.label}
                   </span>
                 </div>
+
+                {state === "running" && (
+                  <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-white/10">
+                    <div className="h-full w-[70%] animate-pulse rounded-full bg-gradient-to-r from-sky-500 to-blue-500" />
+                  </div>
+                )}
 
                 <div className="mt-4 space-y-2 text-xs text-gray-400">
                   <div className="rounded-lg border border-white/10 px-3 py-2">{group.note}</div>
