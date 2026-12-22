@@ -476,7 +476,16 @@ pub async fn resolve_mediafire(
     }
     let body = match cookie {
         Some(cookie) => http_get_with_cookie(client, &url, BROWSER_ACCEPT, cookie).await?,
-        None => http_get(client, &url, BROWSER_ACCEPT).await?,
+        None => match http_get(client, &url, BROWSER_ACCEPT).await {
+            Ok(body) => body,
+            // Mediafire answers 403 via Cloudflare: keep the word in the error
+            // so the pipeline can offer the verification webview.
+            Err(error) => {
+                return Err(AppError::Unavailable(format!(
+                    "Mediafire no respondió (posible Cloudflare): {error}"
+                )))
+            }
+        },
     };
     let direct = extract_mediafire_direct(&body)
         .ok_or_else(|| AppError::NotFound(format!("Mediafire direct link in {url}")))?;
