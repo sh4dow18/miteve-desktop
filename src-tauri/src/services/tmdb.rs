@@ -20,6 +20,13 @@ pub struct TmdbDetails {
     pub year: Option<String>,
     pub rating: f64,
     pub overview: String,
+    pub tagline: Option<String>,
+    pub genres: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TmdbGenre {
+    name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -32,6 +39,8 @@ struct TmdbRaw {
     first_air_date: Option<String>,
     vote_average: Option<f64>,
     overview: Option<String>,
+    tagline: Option<String>,
+    genres: Option<Vec<TmdbGenre>>,
 }
 
 pub fn is_series(content_type: &str) -> bool {
@@ -82,7 +91,7 @@ pub async fn fetch_details(
             .or(raw.name)
             .unwrap_or_else(|| format!("TMDB #{tmdb_id}")),
         poster_url: raw.poster_path.map(|path| format!("{IMAGE_BASE}/w342{path}")),
-        backdrop_url: raw.backdrop_path.map(|path| format!("{IMAGE_BASE}/w780{path}")),
+        backdrop_url: raw.backdrop_path.map(|path| format!("{IMAGE_BASE}/original{path}")),
         year: raw
             .release_date
             .or(raw.first_air_date)
@@ -90,6 +99,13 @@ pub async fn fetch_details(
             .map(|date| date[..4].to_string()),
         rating: raw.vote_average.unwrap_or_default(),
         overview: raw.overview.unwrap_or_default(),
+        tagline: raw.tagline.filter(|tagline| !tagline.is_empty()),
+        genres: raw
+            .genres
+            .unwrap_or_default()
+            .into_iter()
+            .map(|genre| genre.name)
+            .collect(),
     };
 
     if let Ok(mut cache) = cache().lock() {

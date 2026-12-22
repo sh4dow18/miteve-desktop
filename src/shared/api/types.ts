@@ -141,6 +141,8 @@ export interface TmdbDetails {
   year: string | null;
   rating: number;
   overview: string;
+  tagline: string | null;
+  genres: string[];
 }
 
 export interface AppConfig {

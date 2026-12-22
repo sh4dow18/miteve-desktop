@@ -41,6 +41,7 @@ pub fn run() {
             commands::api::upload_to_server,
             commands::api::verify_dash,
             commands::tmdb::get_tmdb_details,
+            commands::slug::slugify,
             commands::pipeline::start_pipeline,
             commands::pipeline::get_job,
             commands::pipeline::list_jobs,

@@ -4,6 +4,7 @@ import { Toaster } from "sonner";
 
 import { commands } from "./shared/api/client";
 import type { SessionInfo } from "./shared/api/types";
+import { DetailPage } from "./features/detail/DetailPage";
 import { LoginPage } from "./features/login/LoginPage";
 import { PipelinePage } from "./features/pipeline/PipelinePage";
 import { SuggestionsPage } from "./features/suggestions/SuggestionsPage";
@@ -57,6 +58,10 @@ function AppRoutes({
       <Route
         path="/pipeline/:reportId"
         element={!session ? <Navigate to="/" replace /> : <PipelinePage />}
+      />
+      <Route
+        path="/detail/:tmdbId"
+        element={!session ? <Navigate to="/" replace /> : <DetailPage />}
       />
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>

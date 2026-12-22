@@ -1,61 +1,118 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
-import {
-  ArrowLeft,
-  CheckCircle2,
-  Circle,
-  CircleDashed,
-  Loader2,
-  Play,
-  SkipForward,
-  Square,
-  XCircle,
-} from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { toast } from "sonner";
+import {
+  ArrowLeft,
+  CalendarDays,
+  Database,
+  Download,
+  FileArchive,
+  Film,
+  Loader2,
+  Mail,
+  Play,
+  RefreshCw,
+  RotateCw,
+  Settings2,
+  Square,
+  Tv,
+  UploadCloud,
+} from "lucide-react";
 
 import { commands } from "../../shared/api/client";
-import type {
-  PipelineJob,
-  PipelineStep,
-  PipelineStepStatus,
-} from "../../shared/api/pipeline";
-import type { SuggestedContentReport, TmdbDetails } from "../../shared/api/types";
+import type { PipelineJob, PipelineStep, PipelineStepStatus } from "../../shared/api/pipeline";
+import type { AppConfig, SuggestedContentReport, TmdbDetails } from "../../shared/api/types";
 import { friendlyError } from "../../shared/lib/errors";
+import { STATUSES } from "../suggestions/SuggestionCard";
 
-const STEP_LABELS: Record<PipelineStep, string> = {
-  scrape: "Buscar fuente",
-  download: "Descargar",
-  decompress: "Descomprimir",
-  transcode1080: "Transcodificar 1080p",
-  transcode360: "Transcodificar 360p",
-  packageDash: "Empaquetar DASH",
-  verify: "Verificar",
-  upload: "Subir",
-  register: "Registrar",
+interface Group {
+  key: string;
+  title: string;
+  description: string;
+  note: string;
+  icon: typeof Download;
+  tone: string;
+  steps: PipelineStep[];
+}
+
+const GROUPS: Group[] = [
+  {
+    key: "download",
+    title: "Descargar Contenido",
+    description: "Descarga el contenido original desde la fuente externa.",
+    note: "Busca en lamovie y descarga el archivo localmente (sin pasar por la API).",
+    icon: Download,
+    tone: "bg-blue-600",
+    steps: ["scrape", "download"],
+  },
+  {
+    key: "decompress",
+    title: "Descomprimir Archivos",
+    description: "Extrae archivos .rar en la carpeta de descarga (unrar x -pcc -o+).",
+    note: "Si unrar no está disponible, usa 7z como respaldo.",
+    icon: FileArchive,
+    tone: "bg-orange-500",
+    steps: ["decompress"],
+  },
+  {
+    key: "register",
+    title: "Registrar Contenido",
+    description: "Registra el contenido en BD como Próximamente (comingSoon=true), solo contenido.",
+    note: "También aprueba la solicitud y agrega los episodios al finalizar.",
+    icon: Database,
+    tone: "bg-emerald-500",
+    steps: ["register"],
+  },
+  {
+    key: "transform",
+    title: "Transformar Contenido",
+    description: "Transcodifica u optimiza el contenido para streaming.",
+    note: "3 transformaciones por archivo (1080p AV1 → 360p → DASH/HLS).",
+    icon: Settings2,
+    tone: "bg-purple-500",
+    steps: ["transcode1080", "transcode360", "packageDash"],
+  },
+  {
+    key: "upload",
+    title: "Subir Contenido",
+    description: "Sube el contenido procesado al almacenamiento.",
+    note: "Solo carpetas DASH · copia por SSH/SCP a la ruta remota.",
+    icon: UploadCloud,
+    tone: "bg-cyan-500",
+    steps: ["verify", "upload"],
+  },
+  {
+    key: "update",
+    title: "Actualizar Contenido",
+    description: "Quita Próximamente y registra/actualiza capítulos (serie) o solo actualiza película.",
+    note: "Se completa junto con el registro.",
+    icon: RotateCw,
+    tone: "bg-emerald-500",
+    steps: ["register"],
+  },
+];
+
+const BADGES: Record<PipelineStepStatus, { label: string; className: string }> = {
+  idle: { label: "Pendiente", className: "border-white/10 text-gray-500" },
+  running: { label: "En curso", className: "border-amber-500/40 text-amber-300" },
+  success: { label: "Completado", className: "border-emerald-500/40 text-emerald-300" },
+  error: { label: "Error", className: "border-[#e50914]/50 text-red-300" },
+  skipped: { label: "Omitido", className: "border-sky-500/40 text-sky-300" },
 };
 
-const STATUS_STYLES: Record<PipelineStepStatus, { className: string; label: string }> = {
-  idle: { className: "border-white/10 text-gray-500", label: "Pendiente" },
-  running: { className: "border-amber-500/40 text-amber-300", label: "En curso" },
-  success: { className: "border-emerald-500/40 text-emerald-300", label: "Listo" },
-  error: { className: "border-[#e50914]/50 text-red-300", label: "Error" },
-  skipped: { className: "border-sky-500/40 text-sky-300", label: "Omitido" },
-};
+const TOTAL_STEPS = 9;
 
-function StepIcon({ status }: { status: PipelineStepStatus }) {
-  switch (status) {
-    case "running":
-      return <Loader2 className="h-4 w-4 animate-spin" />;
-    case "success":
-      return <CheckCircle2 className="h-4 w-4" />;
-    case "error":
-      return <XCircle className="h-4 w-4" />;
-    case "skipped":
-      return <SkipForward className="h-4 w-4" />;
-    default:
-      return <CircleDashed className="h-4 w-4" />;
-  }
+function groupStatus(job: PipelineJob | null, steps: PipelineStep[]): PipelineStepStatus {
+  if (!job) return "idle";
+  const states = steps.map(
+    (step) => job.steps.find((state) => state.step === step)?.status ?? "idle",
+  );
+  if (states.includes("error")) return "error";
+  if (states.includes("running")) return "running";
+  if (states.every((state) => state === "success" || state === "skipped")) return "success";
+  if (states.some((state) => state === "success" || state === "skipped")) return "running";
+  return "idle";
 }
 
 export function PipelinePage() {
@@ -69,14 +126,27 @@ export function PipelinePage() {
 
   const [suggestion, setSuggestion] = useState<SuggestedContentReport | null>(null);
   const [tmdb, setTmdb] = useState<TmdbDetails | null>(null);
+  const [config, setConfig] = useState<AppConfig | null>(null);
   const [customTitle, setCustomTitle] = useState("");
-  const [season, setSeason] = useState("");
-  const [episode, setEpisode] = useState("");
+  const [slugPreview, setSlugPreview] = useState("");
+  const [season, setSeason] = useState("1");
+  const [episode, setEpisode] = useState("1");
   const [job, setJob] = useState<PipelineJob | null>(null);
   const [starting, setStarting] = useState(false);
   const logsRef = useRef<HTMLPreElement>(null);
 
   const isSeries = /serie|tv/i.test(contentType);
+  const running = job?.status === "running";
+
+  const load = () => {
+    commands
+      .getSuggestion(id)
+      .then(setSuggestion)
+      .catch((err) => toast.error(friendlyError(err)));
+    if (tmdbId) {
+      commands.getTmdbDetails(tmdbId, contentType).then(setTmdb).catch(() => {});
+    }
+  };
 
   useEffect(() => {
     let alive = true;
@@ -94,10 +164,35 @@ export function PipelinePage() {
         })
         .catch(() => {});
     }
+    commands
+      .getConfig()
+      .then((next) => {
+        if (alive) setConfig(next);
+      })
+      .catch(() => {});
     return () => {
       alive = false;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id, tmdbId, contentType]);
+
+  useEffect(() => {
+    const source = customTitle.trim() || tmdb?.title || "";
+    if (!source) {
+      setSlugPreview("");
+      return;
+    }
+    let alive = true;
+    commands
+      .slugify(source)
+      .then((slug) => {
+        if (alive) setSlugPreview(slug);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [customTitle, tmdb?.title]);
 
   useEffect(() => {
     let unlistenProgress: (() => void) | undefined;
@@ -125,13 +220,18 @@ export function PipelinePage() {
     if (logsRef.current) logsRef.current.scrollTop = logsRef.current.scrollHeight;
   }, [job?.logs.length]);
 
+  const completed = job
+    ? job.steps.filter((state) => state.status === "success" || state.status === "skipped").length
+    : 0;
+  const percent = useMemo(() => Math.round((completed / TOTAL_STEPS) * 100), [completed]);
+
   const start = async () => {
     setStarting(true);
     try {
       const jobId = await commands.startPipeline({
         reportId: id,
         tmdbId,
-        title: tmdb?.title ?? suggestion?.contentTypeName ?? `TMDB #${tmdbId}`,
+        title: tmdb?.title ?? `TMDB #${tmdbId}`,
         contentType,
         year: tmdb?.year ?? null,
         season: isSeries && season ? Number(season) : null,
@@ -157,7 +257,12 @@ export function PipelinePage() {
     }
   };
 
-  const running = job?.status === "running";
+  const status = suggestion
+    ? STATUSES.find((option) => option.id === suggestion.statusId) ?? STATUSES[0]
+    : null;
+  const reportedAt = suggestion
+    ? new Date(suggestion.reportedAt).toLocaleString("es-ES", { dateStyle: "medium" })
+    : "";
 
   return (
     <div className="min-h-screen bg-background px-6 py-6 text-white">
@@ -169,20 +274,87 @@ export function PipelinePage() {
           <ArrowLeft className="h-4 w-4" /> Volver
         </button>
 
-        <header className="mt-5 flex flex-wrap items-end justify-between gap-4">
-          <div>
-            <h1 className="text-xl font-semibold">{tmdb?.title ?? `Sugerencia #${id}`}</h1>
-            <p className="mt-1 text-xs text-gray-500">
-              TMDB #{tmdbId} · {contentType || "tipo desconocido"}
-              {tmdb?.year ? ` · ${tmdb.year}` : ""}
-            </p>
+        {/* Report header */}
+        <section className="mt-4 rounded-2xl border border-white/10 bg-[#141414] p-5">
+          <div className="flex gap-5">
+            <div className="flex h-[140px] w-[96px] shrink-0 items-center justify-center overflow-hidden rounded-lg bg-white/5">
+              {tmdb?.posterUrl ? (
+                <img src={tmdb.posterUrl} alt={`Póster de ${tmdb.title}`} className="h-full w-full object-cover" />
+              ) : isSeries ? (
+                <Tv className="h-8 w-8 text-gray-600" />
+              ) : (
+                <Film className="h-8 w-8 text-gray-600" />
+              )}
+            </div>
+
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="rounded-full border border-[#e50914]/40 bg-[#e50914]/10 px-2 py-0.5 font-semibold text-red-300">
+                  Sugerencia #{id}
+                </span>
+                <span className="text-gray-400">TMDB #{tmdbId}</span>
+                <span className="text-gray-600">·</span>
+                <span className="text-gray-400">{contentType || "tipo desconocido"}</span>
+              </div>
+              <h1 className="mt-2 text-2xl font-bold">{tmdb?.title ?? `Sugerencia #${id}`}</h1>
+              <p className="text-sm text-gray-500">Solicitud de contenido TMDB #{tmdbId}</p>
+
+              <label className="mt-4 block text-[11px] font-semibold uppercase tracking-[0.18em] text-gray-400">
+                Título personalizado (opcional) — reemplaza al de TMDB para slug y todos los procesos
+                <input
+                  value={customTitle}
+                  onChange={(event) => setCustomTitle(event.target.value)}
+                  placeholder={tmdb?.title ?? "Título en TMDB"}
+                  className="mt-2 w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm normal-case tracking-normal text-white outline-none focus:border-[#e50914]/60"
+                />
+              </label>
+              {slugPreview && (
+                <p className="mt-2 text-xs text-gray-500">
+                  Se usará para generar: slug en descarga/descompresión/transformación/subida/registro.
+                  {" "}Ej:{" "}
+                  <span className="text-gray-300">
+                    {slugPreview}
+                    {isSeries ? "/season-1/episode-1" : ""}
+                  </span>
+                </p>
+              )}
+
+              <div className="mt-3 flex flex-wrap items-center gap-3 text-xs text-gray-500">
+                <span className="inline-flex items-center gap-1">
+                  <Mail className="h-3.5 w-3.5" /> {suggestion?.userEmail ?? "…"}
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <CalendarDays className="h-3.5 w-3.5" /> {reportedAt}
+                </span>
+                {status && (
+                  <span className={`rounded-full border px-2 py-0.5 font-medium ${status.className}`}>
+                    {suggestion?.statusName ?? status.label}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="hidden w-56 shrink-0 self-start rounded-xl border border-white/10 bg-black/30 p-4 md:block">
+              <div className="flex items-center justify-between text-[11px] uppercase tracking-wider text-gray-400">
+                <span>Progreso global</span>
+                <span className="text-white">{percent}%</span>
+              </div>
+              <div className="mt-2 h-1.5 rounded-full bg-white/10">
+                <div className="h-full rounded-full bg-accent transition-all" style={{ width: `${percent}%` }} />
+              </div>
+              <p className="mt-2 text-xs text-gray-500">{completed} de {TOTAL_STEPS} pasos completados</p>
+            </div>
           </div>
+        </section>
+
+        {/* Actions */}
+        <div className="mt-4 flex flex-wrap items-center gap-3">
           {running ? (
             <button
               onClick={() => void cancel()}
               className="inline-flex items-center gap-2 rounded-xl border border-white/10 px-4 py-2 text-sm text-gray-300 hover:bg-white/5"
             >
-              <Square className="h-3.5 w-3.5" /> Cancelar
+              <Square className="h-3.5 w-3.5" /> Cancelar pipeline
             </button>
           ) : (
             <button
@@ -191,71 +363,92 @@ export function PipelinePage() {
               className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-b from-[#e50914] to-[#b5060e] px-4 py-2 text-sm font-semibold text-white shadow-lg shadow-[#e50914]/20 disabled:opacity-50"
             >
               {starting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
-              Iniciar pipeline
+              Ejecutar pipeline completo
             </button>
           )}
-        </header>
+          <button
+            onClick={() => {
+              load();
+              toast.info("Datos recargados.");
+            }}
+            className="inline-flex items-center gap-2 rounded-xl border border-white/10 px-4 py-2 text-sm text-gray-300 hover:bg-white/5"
+          >
+            <RefreshCw className="h-3.5 w-3.5" /> Reintentar
+          </button>
+          <span className="ml-auto inline-flex items-center gap-2 text-xs text-gray-500">
+            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+            API: {config?.apiBaseUrl ?? "no configurada"}
+          </span>
+        </div>
 
-        <section className="mt-5 grid gap-3 rounded-2xl border border-white/10 bg-white/[0.03] p-4 sm:grid-cols-3">
-          <label className="flex flex-col gap-1 text-xs text-gray-400">
-            Título personalizado
-            <input
-              value={customTitle}
-              onChange={(event) => setCustomTitle(event.target.value)}
-              placeholder={tmdb?.title ?? "Título en TMDB"}
-              className="rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm text-white outline-none focus:border-[#e50914]/60"
-            />
-          </label>
-          <label className="flex flex-col gap-1 text-xs text-gray-400">
-            Temporada
-            <input
-              value={season}
-              onChange={(event) => setSeason(event.target.value)}
-              disabled={!isSeries}
-              inputMode="numeric"
-              placeholder={isSeries ? "1" : "Solo series"}
-              className="rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm text-white outline-none focus:border-[#e50914]/60 disabled:opacity-40"
-            />
-          </label>
-          <label className="flex flex-col gap-1 text-xs text-gray-400">
-            Episodio
-            <input
-              value={episode}
-              onChange={(event) => setEpisode(event.target.value)}
-              disabled={!isSeries}
-              inputMode="numeric"
-              placeholder={isSeries ? "1" : "Solo series"}
-              className="rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm text-white outline-none focus:border-[#e50914]/60 disabled:opacity-40"
-            />
-          </label>
-        </section>
-
-        <section className="mt-5 space-y-2" aria-live="polite">
-          {(job?.steps ?? []).map((stepState) => {
-            const style = STATUS_STYLES[stepState.status];
+        {/* Steps */}
+        <div className="mt-4 space-y-3">
+          {GROUPS.map((group, index) => {
+            const state = groupStatus(job, group.steps);
+            const badge = BADGES[state];
+            const Icon = group.icon;
+            const messages = job
+              ? group.steps
+                  .map((step) => job.steps.find((state) => state.step === step))
+                  .filter((stepState) => stepState?.message)
+              : [];
             return (
-              <div
-                key={stepState.step}
-                className={`flex items-center justify-between gap-3 rounded-xl border bg-white/[0.02] px-4 py-2.5 ${style.className}`}
-              >
-                <span className="flex items-center gap-2 text-sm">
-                  <StepIcon status={stepState.status} />
-                  {STEP_LABELS[stepState.step]}
-                </span>
-                <span className="truncate text-xs opacity-80">
-                  {stepState.message ?? style.label}
-                </span>
-              </div>
+              <section key={group.key} className="rounded-2xl border border-white/10 bg-[#141414] p-5">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-start gap-3">
+                    <div className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-lg ${group.tone} text-white`}>
+                      <Icon className="h-5 w-5" />
+                    </div>
+                    <div>
+                      <p className="text-[11px] uppercase tracking-wider text-gray-500">
+                        Paso {index + 1} - {group.key}
+                      </p>
+                      <h2 className="font-semibold">{group.title}</h2>
+                      <p className="text-sm text-gray-500">{group.description}</p>
+                    </div>
+                  </div>
+                  <span className={`shrink-0 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${badge.className}`}>
+                    {badge.label}
+                  </span>
+                </div>
+
+                <div className="mt-4 space-y-2 text-xs text-gray-400">
+                  <div className="rounded-lg border border-white/10 px-3 py-2">{group.note}</div>
+                  {messages.map((stepState) => (
+                    <div key={stepState!.step} className="rounded-lg border border-white/10 px-3 py-2 text-gray-500">
+                      {String(stepState!.step)}: {stepState!.message}
+                    </div>
+                  ))}
+                  {group.key === "download" && isSeries && (
+                    <div className="grid grid-cols-2 gap-3 pt-1">
+                      <label className="text-[11px] font-semibold uppercase tracking-[0.18em] text-gray-400">
+                        Temporada
+                        <input
+                          value={season}
+                          onChange={(event) => setSeason(event.target.value)}
+                          inputMode="numeric"
+                          className="mt-1.5 w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm normal-case tracking-normal text-white outline-none focus:border-[#e50914]/60"
+                        />
+                      </label>
+                      <label className="text-[11px] font-semibold uppercase tracking-[0.18em] text-gray-400">
+                        Episodio
+                        <input
+                          value={episode}
+                          onChange={(event) => setEpisode(event.target.value)}
+                          inputMode="numeric"
+                          className="mt-1.5 w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm normal-case tracking-normal text-white outline-none focus:border-[#e50914]/60"
+                        />
+                      </label>
+                    </div>
+                  )}
+                </div>
+              </section>
             );
           })}
-          {!job && (
-            <p className="flex items-center gap-2 rounded-xl border border-dashed border-white/10 px-4 py-8 text-sm text-gray-500">
-              <Circle className="h-4 w-4" /> Aún no hay un job en esta sesión. Inicia el pipeline para ver el progreso.
-            </p>
-          )}
-        </section>
+        </div>
 
-        <section className="mt-5">
+        {/* Logs */}
+        <section className="mt-4">
           <h2 className="mb-2 text-xs uppercase tracking-widest text-gray-500">Registro</h2>
           <pre
             ref={logsRef}

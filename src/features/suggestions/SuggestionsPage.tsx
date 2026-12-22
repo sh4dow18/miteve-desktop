@@ -2,7 +2,6 @@ import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { ChevronLeft, ChevronRight, Inbox, LogOut } from "lucide-react";
 import { toast } from "sonner";
-import { openUrl } from "@tauri-apps/plugin-opener";
 
 import type { SessionInfo, SuggestedContentReport } from "../../shared/api/types";
 import { friendlyError } from "../../shared/lib/errors";
@@ -15,9 +14,9 @@ interface SuggestionsPageProps {
   onLogout: () => void;
 }
 
-export function SuggestionsPage({ session, onLogout }: SuggestionsPageProps) {
+export function SuggestionsPage({ onLogout }: SuggestionsPageProps) {
   const navigate = useNavigate();
-  const { tab, setTab, page, setPage, data, loading, error, reload, updateStatus } =
+  const { tab, setTab, page, setPage, data, counts, loading, error, reload, updateStatus } =
     useSuggestions();
   const [rejecting, setRejecting] = useState<SuggestedContentReport | null>(null);
 
@@ -39,46 +38,49 @@ export function SuggestionsPage({ session, onLogout }: SuggestionsPageProps) {
   };
 
   const openDetail = (report: SuggestedContentReport) => {
-    const kind = /serie|tv/i.test(report.contentTypeName) ? "tv" : "movie";
-    void openUrl(`https://www.themoviedb.org/${kind}/${report.tmdbId}`);
+    const params = new URLSearchParams({
+      type: report.contentTypeName,
+      reportId: String(report.id),
+    });
+    navigate(`/detail/${report.tmdbId}?${params.toString()}`);
   };
 
   const totalPages = Math.max(data?.totalPages ?? 1, 1);
 
   return (
     <div className="flex min-h-screen flex-col bg-background text-white">
-      <header className="flex items-center justify-between border-b border-white/10 px-6 py-4">
-        <div className="flex items-center gap-3">
-          <span className="h-2.5 w-2.5 rounded-full bg-accent" aria-hidden />
-          <div>
-            <h1 className="text-lg font-semibold leading-tight">Solicitar contenido</h1>
-            <p className="text-xs text-gray-500">Sesión de usuario {session.userId}</p>
-          </div>
+      <header className="flex items-center justify-between border-b border-white/10 px-8 py-5">
+        <div>
+          <h1 className="text-xl font-bold leading-tight text-white">Sugerencias de Contenido</h1>
+          <p className="mt-0.5 text-sm text-gray-500">Gestión paginada de solicitudes de contenido</p>
         </div>
         <button
           onClick={onLogout}
-          className="inline-flex items-center gap-2 rounded-xl border border-white/10 px-3 py-1.5 text-sm text-gray-300 hover:bg-white/5"
+          className="inline-flex items-center gap-2 rounded-lg border border-white/10 px-3 py-1.5 text-sm text-gray-300 hover:bg-white/5"
         >
           <LogOut className="h-4 w-4" /> Cerrar sesión
         </button>
       </header>
 
-      <main className="mx-auto w-full max-w-5xl flex-1 px-6 py-6">
-        <div className="mb-4 inline-flex rounded-xl border border-white/10 bg-white/[0.03] p-1">
+      <main className="w-full flex-1 px-8 py-6">
+        <div className="mb-4 flex gap-2">
           {(
             [
-              ["active", "Activas"],
-              ["rejected", "Rechazadas"],
+              ["active", "Activas", counts?.active],
+              ["rejected", "Rechazadas", counts?.rejected],
             ] as const
-          ).map(([value, label]) => (
+          ).map(([value, label, count]) => (
             <button
               key={value}
               onClick={() => setTab(value)}
-              className={`rounded-lg px-4 py-1.5 text-sm transition ${
-                tab === value ? "bg-accent font-semibold text-white" : "text-gray-400 hover:text-white"
+              className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
+                tab === value
+                  ? "bg-white font-semibold text-black"
+                  : "bg-white/5 text-gray-300 hover:bg-white/10"
               }`}
             >
               {label}
+              {count !== undefined && <span className="ml-1.5 opacity-70">{count}</span>}
             </button>
           ))}
         </div>

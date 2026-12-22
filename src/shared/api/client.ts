@@ -23,7 +23,7 @@ import type {
 export const commands = {
   // Config
   getConfig: () => invoke<AppConfig>("get_config"),
-  setConfig: (config: AppConfig) => invoke<AppConfig>("set_config", { config }),
+  setConfig: (config: AppConfig) => invoke<AppConfig>("set_config", { next: config }),
 
   // Session
   login: (email: string, password: string) =>
@@ -70,6 +70,9 @@ export const commands = {
   // TMDB
   getTmdbDetails: (tmdbId: number, contentType: string) =>
     invoke<TmdbDetails>("get_tmdb_details", { tmdbId, contentType }),
+
+  // Text
+  slugify: (text: string) => invoke<string>("slugify", { text }),
 
   // Local pipeline
   startPipeline: (input: StartPipelineInput) =>

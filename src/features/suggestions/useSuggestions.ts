@@ -12,9 +12,22 @@ export function useSuggestions() {
   const [tab, setTabState] = useState<SuggestionTab>("active");
   const [page, setPage] = useState(0);
   const [data, setData] = useState<PageResponse<SuggestedContentReport> | null>(null);
+  const [counts, setCounts] = useState<{ active: number; rejected: number } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const requestId = useRef(0);
+
+  const refreshCounts = useCallback(async () => {
+    try {
+      const [active, rejected] = await Promise.all([
+        commands.getSuggestions(0, 1),
+        commands.getRejectedSuggestions(0, 1),
+      ]);
+      setCounts({ active: active.totalElements, rejected: rejected.totalElements });
+    } catch {
+      // Counters are cosmetic: a failed fetch just hides them.
+    }
+  }, []);
 
   const load = useCallback(async () => {
     const id = ++requestId.current;
@@ -26,12 +39,13 @@ export function useSuggestions() {
           ? await commands.getSuggestions(page, PAGE_SIZE)
           : await commands.getRejectedSuggestions(page, PAGE_SIZE);
       if (id === requestId.current) setData(result);
+      void refreshCounts();
     } catch (err) {
       if (id === requestId.current) setError(friendlyError(err));
     } finally {
       if (id === requestId.current) setLoading(false);
     }
-  }, [tab, page]);
+  }, [tab, page, refreshCounts]);
 
   useEffect(() => {
     void load();
@@ -53,6 +67,7 @@ export function useSuggestions() {
     page,
     setPage,
     data,
+    counts,
     loading,
     error,
     reload: load,
