@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 use super::error::AppError;
 
@@ -44,6 +44,7 @@ pub async fn download_to_file(
     url: &str,
     dest: &Path,
     referer: Option<&str>,
+    progress: Option<&(dyn Fn(u64, Option<u64>) + Sync)>,
 ) -> Result<DownloadReport, AppError> {
     if url.starts_with("magnet:") {
         return Err(AppError::Unavailable(
@@ -80,7 +81,7 @@ pub async fn download_to_file(
     let status = response.status();
     let mut used_curl = false;
     let bytes = if status.is_success() {
-        stream_to_part(response, dest).await?
+        stream_to_part(response, dest, progress).await?
     } else if CURL_FALLBACK_STATUSES.contains(&status.as_u16()) {
         used_curl = true;
         curl_download(url, dest)?
@@ -105,11 +106,17 @@ fn part_path(dest: &Path) -> PathBuf {
     dest.with_file_name(format!("{file_name}.part"))
 }
 
-async fn stream_to_part(response: reqwest::Response, dest: &Path) -> Result<u64, AppError> {
+async fn stream_to_part(
+    response: reqwest::Response,
+    dest: &Path,
+    progress: Option<&(dyn Fn(u64, Option<u64>) + Sync)>,
+) -> Result<u64, AppError> {
     let part = part_path(dest);
     let mut response = response;
+    let total_size = response.content_length();
     let mut file = tokio::fs::File::create(&part).await?;
     let mut total: u64 = 0;
+    let mut last_reported: u64 = 0;
     while let Some(chunk) = response
         .chunk()
         .await
@@ -117,6 +124,13 @@ async fn stream_to_part(response: reqwest::Response, dest: &Path) -> Result<u64,
     {
         file.write_all(&chunk).await?;
         total += chunk.len() as u64;
+        if let Some(callback) = progress {
+            let finished = total_size.is_some_and(|size| total >= size);
+            if total - last_reported >= 8 * 1024 * 1024 || finished {
+                last_reported = total;
+                callback(total, total_size);
+            }
+        }
     }
     file.flush().await?;
     Ok(total)
@@ -204,6 +218,7 @@ pub async fn download_torrent(
     series: bool,
     season: Option<u32>,
     episode: Option<u32>,
+    progress: Option<&(dyn Fn(&str) + Sync)>,
 ) -> Result<PathBuf, AppError> {
     let available = tokio::process::Command::new("aria2c")
         .arg("--version")
@@ -227,6 +242,7 @@ pub async fn download_torrent(
     let mut command = tokio::process::Command::new("aria2c");
     command
         .arg("--seed-time=0")
+        .arg("--summary-interval=5")
         .arg("--dir")
         .arg(&temp)
         .arg("--allow-overwrite=true");
@@ -235,12 +251,43 @@ pub async fn download_torrent(
     }
     command.arg(url);
 
-    let output = tokio::time::timeout(TORRENT_TIMEOUT, command.output())
-        .await
-        .map_err(|_| AppError::Unavailable("timeout descargando torrent (60 min)".into()))?
+    let mut child = command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .map_err(|e| AppError::Network(format!("aria2c: {e}")))?;
-    if !output.status.success() {
-        let mut stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| AppError::Network("aria2c: sin stdout".into()))?;
+    let stderr_handle = child.stderr.take();
+    let mut lines = tokio::io::BufReader::new(stdout).lines();
+
+    let stream = async {
+        let read_stderr = async {
+            let mut stderr = String::new();
+            if let Some(mut handle) = stderr_handle {
+                let _ = tokio::io::AsyncReadExt::read_to_string(&mut handle, &mut stderr).await;
+            }
+            stderr
+        };
+        let (stderr, status) = tokio::join!(read_stderr, async {
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(progress) = progress {
+                    progress(line.trim());
+                }
+            }
+            child.wait().await
+        });
+        (stderr, status)
+    };
+
+    let (stderr, status) = tokio::time::timeout(TORRENT_TIMEOUT, stream)
+        .await
+        .map_err(|_| AppError::Unavailable("timeout descargando torrent (60 min)".into()))?;
+    let status = status.map_err(|e| AppError::Network(format!("aria2c: {e}")))?;
+    if !status.success() {
+        let mut stderr = stderr;
         stderr.truncate(500);
         let _ = tokio::fs::remove_dir_all(&temp).await;
         return Err(AppError::Unavailable(format!("aria2c falló: {stderr}")));

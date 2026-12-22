@@ -519,6 +519,14 @@ async fn execute(
         )
         .await?;
         run.handle.push_log(format!("source: {} -> {}", source.provider, source.page_url));
+        for entry in &source.all_downloads {
+            let entry_url = if entry.url_raw.is_empty() { &entry.url } else { &entry.url_raw };
+            run.handle.push_log(format!(
+                "entry [{}] {}",
+                scrape::entry_priority(entry),
+                entry_url.chars().take(140).collect::<String>()
+            ));
+        }
         run.step_done(Step::Scrape, format!("provider {}", source.provider));
         run.scrape = Some(source);
     }
@@ -537,6 +545,28 @@ async fn execute(
             return Err(AppError::NotFound("no source URL: run the Scrape step first".into()));
         } else {
             if download::is_torrent_url(&url) {
+                run.handle.set_step(
+                    Step::Download,
+                    StepStatusKind::Running,
+                    Some("descargando torrent (aria2c)…".into()),
+                );
+                emit(&run.app, &run.handle);
+                let app = run.app.clone();
+                let handle = run.handle.clone();
+                let tick = std::sync::atomic::AtomicUsize::new(0);
+                let progress = move |line: &str| {
+                    let count = tick.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let short: String = line.chars().take(160).collect();
+                    handle.set_step(
+                        Step::Download,
+                        StepStatusKind::Running,
+                        Some(short.clone()),
+                    );
+                    if count % 10 == 0 {
+                        handle.push_log(format!("[aria2c] {short}"));
+                    }
+                    emit(&app, &handle);
+                };
                 let media = download::download_torrent(
                     &url,
                     &run.workdir,
@@ -544,6 +574,7 @@ async fn execute(
                     run.series,
                     run.input.season,
                     run.input.episode,
+                    Some(&progress),
                 )
                 .await?;
                 run.handle.push_log(format!("torrent downloaded: {}", media.display()));
@@ -556,7 +587,23 @@ async fn execute(
                     ),
                 );
             } else {
-                let report = download::download_to_file(&url, &dest, Some(&referer)).await?;
+                let app = run.app.clone();
+                let handle = run.handle.clone();
+                let progress = move |done: u64, total: Option<u64>| {
+                    let message = match total {
+                        Some(total) if total > 0 => format!(
+                            "{:.1} MB / {:.1} MB ({:.0}%)",
+                            done as f64 / 1_048_576.0,
+                            total as f64 / 1_048_576.0,
+                            done as f64 * 100.0 / total as f64
+                        ),
+                        _ => format!("{:.1} MB descargados", done as f64 / 1_048_576.0),
+                    };
+                    handle.set_step(Step::Download, StepStatusKind::Running, Some(message));
+                    emit(&app, &handle);
+                };
+                let report =
+                    download::download_to_file(&url, &dest, Some(&referer), Some(&progress)).await?;
                 run.handle.push_log(format!("downloaded {} bytes", report.bytes));
                 run.step_done(Step::Download, format!("{} bytes", report.bytes));
             }
