@@ -333,24 +333,17 @@ impl Run {
 }
 
 fn archive_name(download_url: &str, slug: &str, series: bool, season: Option<u32>, episode: Option<u32>) -> PathBuf {
-    let last = download_url
-        .split('?')
-        .next()
-        .unwrap_or(download_url)
-        .rsplit('/')
-        .next()
-        .unwrap_or("")
-        .trim();
-    let candidate = if last.contains('.') && last.len() <= 120 { last.to_string() } else { format!("{slug}.rar") };
+    // Same layout as the API: {base}/{folderSlug}/season-N/episode-N.ext for
+    // series and {base}/{folderSlug}.ext for movies.
+    let ext = download::decide_extension(download_url);
     if series {
         PathBuf::from(format!(
-            "{slug}/season-{}/episode-{}",
+            "{slug}/season-{}/episode-{}{ext}",
             season.unwrap_or(1),
             episode.unwrap_or(1)
         ))
-        .join(candidate)
     } else {
-        PathBuf::from(candidate)
+        PathBuf::from(format!("{slug}{ext}"))
     }
 }
 
@@ -436,10 +429,7 @@ async fn execute(
 
     let series = tmdb::is_series(&input.content_type);
     let base_title = input.custom_title.clone().unwrap_or_else(|| input.title.clone());
-    let mut slug = slug::slugify(&base_title);
-    if series {
-        slug = slug::slug_without_year(&slug);
-    }
+    let slug = slug::slug_without_year(&slug::slugify(&base_title));
 
     handle.update(|job| job.workdir = workdir.display().to_string());
 
@@ -480,7 +470,11 @@ async fn execute(
     }
 
     // 2. Download
-    let url = run.scrape.as_ref().map(|s| s.download_url.clone()).unwrap_or_default();
+    let (url, referer) = run
+        .scrape
+        .as_ref()
+        .map(|s| (s.download_url.clone(), s.page_url.clone()))
+        .unwrap_or_default();
     let dest = run.workdir.join(archive_name(&url, &run.slug, run.series, run.input.season, run.input.episode));
     if run.step_start(Step::Download, "downloading archive")? {
         if dest.exists() {
@@ -488,15 +482,42 @@ async fn execute(
         } else if url.is_empty() {
             return Err(AppError::NotFound("no source URL: run the Scrape step first".into()));
         } else {
-            let report = download::download_to_file(&url, &dest).await?;
-            run.handle.push_log(format!("downloaded {} bytes", report.bytes));
-            run.step_done(Step::Download, format!("{} bytes", report.bytes));
+            if download::is_torrent_url(&url) {
+                let media = download::download_torrent(
+                    &url,
+                    &run.workdir,
+                    &run.slug,
+                    run.series,
+                    run.input.season,
+                    run.input.episode,
+                )
+                .await?;
+                run.handle.push_log(format!("torrent downloaded: {}", media.display()));
+                run.media = Some(media.clone());
+                run.step_done(
+                    Step::Download,
+                    format!(
+                        "torrent -> {}",
+                        media.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+                    ),
+                );
+            } else {
+                let report = download::download_to_file(&url, &dest, Some(&referer)).await?;
+                run.handle.push_log(format!("downloaded {} bytes", report.bytes));
+                run.step_done(Step::Download, format!("{} bytes", report.bytes));
+            }
         }
     }
 
     // 3. Decompress
     if run.step_start(Step::Decompress, "extracting archive")? {
-        let archive = if dest.exists() { dest.clone() } else { find_archive(&run.workdir).unwrap_or(dest.clone()) };
+        let archive = if let Some(media) = run.media.clone() {
+            media
+        } else if dest.exists() {
+            dest.clone()
+        } else {
+            find_archive(&run.workdir).unwrap_or(dest.clone())
+        };
         let ext = archive.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
         if matches!(ext.as_str(), "mp4" | "mkv" | "avi" | "webm") {
             run.media = Some(archive.clone());

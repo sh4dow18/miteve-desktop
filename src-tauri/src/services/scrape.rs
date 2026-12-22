@@ -528,7 +528,10 @@ pub async fn find_source(
     let download_url = if raw.to_lowercase().contains("mediafire.com") {
         match resolve_mediafire(&client, &raw).await {
             Ok(direct) => direct,
-            Err(error) => return Err(error),
+            Err(error) => match torrent_candidate(&entries) {
+                Some(torrent) => torrent,
+                None => return Err(error),
+            },
         }
     } else if raw.starts_with("magnet:") || raw.ends_with(".torrent") {
         // The download step can still use the torrent through aria2c.
@@ -542,6 +545,27 @@ pub async fn find_source(
         page_url: raw,
         download_url,
         all_downloads: entries,
+    })
+}
+
+/// Torrent fallback candidate: 1080p latino entry, `.torrent` URL preferred
+/// over a magnet link (same preference as the API).
+pub fn torrent_candidate(entries: &[DownloadEntry]) -> Option<String> {
+    let mut candidates: Vec<&DownloadEntry> = entries
+        .iter()
+        .filter(|entry| {
+            let url = if entry.url_raw.is_empty() { &entry.url } else { &entry.url_raw };
+            url.starts_with("magnet:") || url.to_lowercase().contains(".torrent")
+        })
+        .filter(|entry| entry.quality.to_lowercase().contains("1080p"))
+        .filter(|entry| is_latino_lang(&entry.lang))
+        .collect();
+    candidates.sort_by_key(|entry| {
+        let url = if entry.url_raw.is_empty() { &entry.url } else { &entry.url_raw };
+        if url.to_lowercase().contains(".torrent") { 0 } else { 1 }
+    });
+    candidates.first().map(|entry| {
+        if entry.url_raw.is_empty() { entry.url.clone() } else { entry.url_raw.clone() }
     })
 }
 
