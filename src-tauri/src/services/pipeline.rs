@@ -517,7 +517,14 @@ async fn execute(
             },
         )
         .await?;
-        run.handle.push_log(format!("source: {} -> {}", source.provider, source.page_url));
+        run.handle.push_log(format!("source: {} -> {}", source.provider, source.download_url));
+        if let Some(reason) = &source.fallback_reason {
+            run.handle.push_log(format!("mediafire failed: {reason}"));
+            if reason.to_lowercase().contains("cloudflare") {
+                run.handle
+                    .push_log("Cloudflare bloqueó Mediafire - se usa torrent como respaldo".to_string());
+            }
+        }
         for entry in &source.all_downloads {
             let entry_url = if entry.url_raw.is_empty() { &entry.url } else { &entry.url_raw };
             run.handle.push_log(format!(

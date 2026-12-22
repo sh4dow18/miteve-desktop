@@ -49,6 +49,8 @@ pub struct ScrapeResult {
     pub download_url: String,
     #[serde(default)]
     pub all_downloads: Vec<DownloadEntry>,
+    #[serde(default)]
+    pub fallback_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -523,6 +525,7 @@ pub async fn find_source(
                             page_url: source.page_url,
                             download_url,
                             all_downloads: Vec::new(),
+                            fallback_reason: None,
                         });
                     }
                 }
@@ -555,11 +558,15 @@ pub async fn find_source(
         .ok_or_else(|| AppError::NotFound("the player returned no download links".into()))?;
     let raw = if entry.url_raw.is_empty() { entry.url.clone() } else { entry.url_raw.clone() };
 
+    let mut fallback_reason = None;
     let download_url = if raw.to_lowercase().contains("mediafire.com") {
         match resolve_mediafire(&client, &raw).await {
             Ok(direct) => direct,
             Err(error) => match torrent_candidate(&entries) {
-                Some(torrent) => torrent,
+                Some(torrent) => {
+                    fallback_reason = Some(error.to_string());
+                    torrent
+                }
                 None => return Err(error),
             },
         }
@@ -575,6 +582,7 @@ pub async fn find_source(
         page_url: raw,
         download_url,
         all_downloads: entries,
+        fallback_reason,
     })
 }
 
@@ -602,6 +610,49 @@ pub fn torrent_candidate(entries: &[DownloadEntry]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "network probe: run with --ignored --nocapture"]
+    async fn probe_dragon_ball_mediafire() {
+        let config = crate::services::config::AppConfig {
+            api_base_url: None,
+            tmdb_api_key: None,
+            ssh_host: None,
+            ssh_port: None,
+            ssh_user: None,
+            remote_root: None,
+            ssh_password: None,
+        };
+        let input = ScrapeInput {
+            title: "Dragon Ball Super: Super Hero".into(),
+            year: Some("2022".into()),
+            content_type: "Película".into(),
+            season: None,
+            episode: None,
+        };
+        let source = find_source(&config, &input).await.expect("scrape");
+        println!("source: {} -> {}", source.provider, source.download_url);
+        let client = http();
+        let posts = search_lamovie(&client, LAMOVIE_FAST_API, &input.title).await.expect("search");
+        let post = pick_best_post(&posts, &input.title, input.year.as_deref(), false).expect("post");
+        let entries = fetch_player(&client, &post.source_api, post.id).await.expect("player");
+        for entry in &entries {
+            let url = if entry.url_raw.is_empty() { &entry.url } else { &entry.url_raw };
+            println!(
+                "prio {} latino {} lang={:?} {}",
+                entry_priority(entry),
+                is_latino_lang(&entry.lang),
+                entry.lang,
+                url
+            );
+        }
+        let chosen = pick_entry(&entries).expect("entry");
+        let chosen_url = if chosen.url_raw.is_empty() { &chosen.url } else { &chosen.url_raw };
+        println!("chosen: {chosen_url}");
+        if chosen_url.contains("mediafire.com") {
+            println!("resolve: {:?}", resolve_mediafire(&client, chosen_url).await);
+        }
+    }
 
     fn post(id: i64, title: &str, year: &str, kind: &str) -> LamoviePost {
         LamoviePost {
