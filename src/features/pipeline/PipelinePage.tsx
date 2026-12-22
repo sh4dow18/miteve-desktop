@@ -145,6 +145,7 @@ export function PipelinePage() {
   const [audioTrack, setAudioTrack] = useState("0");
   const [subtitleTrack, setSubtitleTrack] = useState("0");
   const chainRef = useRef({ cancelled: false });
+  const [extraCheck, setExtraCheck] = useState<{ kind: "mp4" | "transform" | null; checking: boolean; results: WorkFileStatus[] }>({ kind: null, checking: false, results: [] });
   const [chainInfo, setChainInfo] = useState<{ index: number; total: number } | null>(null);
   const [downloadItems, setDownloadItems] = useState<
     Array<{
@@ -350,6 +351,38 @@ export function PipelinePage() {
       toast.info("Cancelación solicitada: el job se detiene al terminar el paso actual.");
     } catch (err) {
       toast.error(friendlyError(err));
+    }
+  };
+
+  const verifyExtra = async (kind: "mp4" | "transform") => {
+    const episodes = buildEpisodes();
+    if (episodes.length === 0) return;
+    setExtraCheck({ kind, checking: true, results: [] });
+    try {
+      const results: WorkFileStatus[] = [];
+      for (const [epSeason, epEpisode] of episodes) {
+        const filenames =
+          kind === "mp4"
+            ? isSeries
+              ? [`${slugPreview || "slug"}/season-${epSeason}/episode-${epEpisode}.mp4`]
+              : [`${slugPreview || "slug"}.mp4`]
+            : [
+                `${slugPreview || "slug"}-av1.mkv`,
+                `${slugPreview || "slug"}-low.mkv`,
+                `${slugPreview || "slug"}/manifest.mpd`,
+              ];
+        const checked = await commands.checkWorkFiles(
+          id,
+          isSeries ? epSeason : null,
+          isSeries ? epEpisode : null,
+          filenames,
+        );
+        results.push(...checked);
+      }
+      setExtraCheck({ kind, checking: false, results });
+    } catch (err) {
+      toast.error(friendlyError(err));
+      setExtraCheck({ kind, checking: false, results: [] });
     }
   };
 
@@ -689,6 +722,75 @@ export function PipelinePage() {
                       >
                         <RefreshCw className={`h-3 w-3 ${rarCheck.checking ? "animate-spin" : ""}`} />
                         Verificar rars
+                      </button>
+                    </div>
+                  )}
+                  {group.key === "decompress" && (
+                    <div className="flex flex-wrap items-center gap-3 rounded-lg border border-white/10 bg-white/[0.02] px-3 py-2 text-[11px] text-gray-400">
+                      <FileArchive className="h-4 w-4 shrink-0 text-amber-300" />
+                      {extraCheck.kind === "mp4" && extraCheck.checking ? (
+                        <span className="text-amber-300">Verificando MP4 existentes...</span>
+                      ) : extraCheck.kind === "mp4" && extraCheck.results.length > 0 ? (
+                        extraCheck.results.every((item) => item.exists) ? (
+                          <span className="text-emerald-300">
+                            MP4 ya existentes: {extraCheck.results.length} archivo(s) — puedes continuar
+                          </span>
+                        ) : (
+                          <span className="text-amber-300">
+                            {extraCheck.results.filter((item) => item.exists).length}/
+                            {extraCheck.results.length} MP4 existentes
+                          </span>
+                        )
+                      ) : (
+                        <span className="font-mono">
+                          Esperado MP4: {expectedRarCount} archivo(s) (
+                          {isSeries
+                            ? `${slugPreview || "slug"}/season-X/episode-Y.mp4`
+                            : `${slugPreview || "slug"}.mp4`}
+                          )
+                        </span>
+                      )}
+                      <button
+                        onClick={() => void verifyExtra("mp4")}
+                        disabled={extraCheck.checking || running || !tmdbId}
+                        className="ml-auto inline-flex items-center gap-1.5 rounded-md border border-white/10 px-2.5 py-1 text-[11px] text-gray-300 hover:bg-white/5 disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`h-3 w-3 ${extraCheck.kind === "mp4" && extraCheck.checking ? "animate-spin" : ""}`}
+                        />
+                        Verificar MP4
+                      </button>
+                    </div>
+                  )}
+                  {group.key === "transform" && (
+                    <div className="flex flex-wrap items-center gap-3 rounded-lg border border-white/10 bg-white/[0.02] px-3 py-2 text-[11px] text-gray-400">
+                      <FileArchive className="h-4 w-4 shrink-0 text-violet-300" />
+                      {extraCheck.kind === "transform" && extraCheck.checking ? (
+                        <span className="text-violet-300">Verificando transformados...</span>
+                      ) : extraCheck.kind === "transform" && extraCheck.results.length > 0 ? (
+                        <span
+                          className={
+                            extraCheck.results.every((item) => item.exists)
+                              ? "text-emerald-300"
+                              : "text-violet-300"
+                          }
+                        >
+                          {extraCheck.results.filter((item) => item.exists).length}/
+                          {extraCheck.results.length} sub-pasos ya existen (
+                          {Math.floor(extraCheck.results.length / 3)} archivo(s) revisados)
+                        </span>
+                      ) : (
+                        <span>Verifica si -av1.mkv, -low.mkv y manifest.mpd ya existen</span>
+                      )}
+                      <button
+                        onClick={() => void verifyExtra("transform")}
+                        disabled={extraCheck.checking || running || !tmdbId}
+                        className="ml-auto inline-flex items-center gap-1.5 rounded-md border border-white/10 px-2.5 py-1 text-[11px] text-gray-300 hover:bg-white/5 disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`h-3 w-3 ${extraCheck.kind === "transform" && extraCheck.checking ? "animate-spin" : ""}`}
+                        />
+                        Verificar transformados
                       </button>
                     </div>
                   )}
