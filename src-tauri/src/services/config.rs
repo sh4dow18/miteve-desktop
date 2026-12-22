@@ -14,6 +14,13 @@ const CONFIG_FILE: &str = "config.json";
 pub struct AppConfig {
     pub api_base_url: Option<String>,
     pub tmdb_api_key: Option<String>,
+    pub ssh_host: Option<String>,
+    pub ssh_port: Option<u16>,
+    pub ssh_user: Option<String>,
+    pub remote_root: Option<String>,
+    /// Never written to config.json: stored in the OS keychain.
+    #[serde(skip)]
+    pub ssh_password: Option<String>,
 }
 
 pub struct ConfigState(Mutex<AppConfig>);
@@ -27,6 +34,8 @@ impl ConfigState {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => AppConfig::default(),
             Err(e) => return Err(AppError::Io(e)),
         };
+        let mut config: AppConfig = config;
+        config.ssh_password = load_ssh_password();
         Ok(Self(Mutex::new(config)))
     }
 
@@ -48,6 +57,9 @@ impl ConfigState {
 }
 
 pub fn save(app: &AppHandle, config: &AppConfig) -> Result<(), AppError> {
+    if let Some(password) = &config.ssh_password {
+        store_ssh_password(password)?;
+    }
     let path = config_path(app)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -64,4 +76,28 @@ fn config_path(app: &AppHandle) -> Result<PathBuf, AppError> {
         .app_data_dir()
         .map_err(|e| AppError::Config(e.to_string()))?;
     Ok(dir.join(CONFIG_FILE))
+}
+
+const KEYCHAIN_SERVICE: &str = "miteve-desktop";
+const SSH_PASSWORD_ACCOUNT: &str = "ssh-password";
+
+fn ssh_entry() -> Result<keyring::Entry, AppError> {
+    keyring::Entry::new(KEYCHAIN_SERVICE, SSH_PASSWORD_ACCOUNT)
+        .map_err(|e| AppError::Config(format!("keychain unavailable: {e}")))
+}
+
+pub fn load_ssh_password() -> Option<String> {
+    ssh_entry().ok()?.get_password().ok()
+}
+
+pub fn store_ssh_password(password: &str) -> Result<(), AppError> {
+    let entry = ssh_entry()?;
+    if password.is_empty() {
+        let _ = entry.delete_credential();
+        Ok(())
+    } else {
+        entry
+            .set_password(password)
+            .map_err(|e| AppError::Config(format!("could not store the SSH password: {e}")))
+    }
 }

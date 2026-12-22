@@ -8,3 +8,4 @@ pub mod pipeline;
 pub mod scrape;
 pub mod slug;
 pub mod tmdb;
+pub mod upload;

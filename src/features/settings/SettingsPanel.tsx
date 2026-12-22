@@ -10,7 +10,15 @@ interface SettingsPanelProps {
 }
 
 export function SettingsPanel({ open, onClose }: SettingsPanelProps) {
-  const [config, setConfig] = useState<AppConfig>({ apiBaseUrl: null, tmdbApiKey: null });
+  const [config, setConfig] = useState<AppConfig>({
+    apiBaseUrl: null,
+    tmdbApiKey: null,
+    sshHost: null,
+    sshPort: null,
+    sshUser: null,
+    remoteRoot: null,
+    sshPassword: null,
+  });
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -32,6 +40,11 @@ export function SettingsPanel({ open, onClose }: SettingsPanelProps) {
       await commands.setConfig({
         apiBaseUrl: config.apiBaseUrl?.trim() || null,
         tmdbApiKey: config.tmdbApiKey?.trim() || null,
+        sshHost: config.sshHost?.trim() || null,
+        sshPort: config.sshPort ?? null,
+        sshUser: config.sshUser?.trim() || null,
+        remoteRoot: config.remoteRoot?.trim() || null,
+        sshPassword: config.sshPassword || null,
       });
       onClose();
     } catch (err) {
@@ -68,6 +81,63 @@ export function SettingsPanel({ open, onClose }: SettingsPanelProps) {
             className="mt-2 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm normal-case tracking-normal text-white outline-none focus:border-[#e50914]/60"
           />
         </label>
+
+        <div className="mt-6 border-t border-white/10 pt-4">
+          <h3 className="text-[11px] font-semibold uppercase tracking-[0.2em] text-gray-400">
+            Servidor de streaming (SFTP)
+          </h3>
+          <div className="mt-3 grid grid-cols-[1fr_88px] gap-3">
+            <label className="block text-[11px] font-semibold uppercase tracking-[0.2em] text-gray-400">
+              Host
+              <input
+                value={config.sshHost ?? ""}
+                onChange={(e) => setConfig({ ...config, sshHost: e.target.value })}
+                placeholder="192.168.0.254"
+                className="mt-2 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm normal-case tracking-normal text-white outline-none focus:border-[#e50914]/60"
+              />
+            </label>
+            <label className="block text-[11px] font-semibold uppercase tracking-[0.2em] text-gray-400">
+              Puerto
+              <input
+                type="number"
+                value={config.sshPort ?? ""}
+                onChange={(e) =>
+                  setConfig({ ...config, sshPort: e.target.value ? Number(e.target.value) : null })
+                }
+                placeholder="22"
+                className="mt-2 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm normal-case tracking-normal text-white outline-none focus:border-[#e50914]/60"
+              />
+            </label>
+          </div>
+          <label className="mt-3 block text-[11px] font-semibold uppercase tracking-[0.2em] text-gray-400">
+            Usuario
+            <input
+              value={config.sshUser ?? ""}
+              onChange={(e) => setConfig({ ...config, sshUser: e.target.value })}
+              placeholder="sh4dow"
+              className="mt-2 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm normal-case tracking-normal text-white outline-none focus:border-[#e50914]/60"
+            />
+          </label>
+          <label className="mt-3 block text-[11px] font-semibold uppercase tracking-[0.2em] text-gray-400">
+            Contraseña
+            <input
+              type="password"
+              value={config.sshPassword ?? ""}
+              onChange={(e) => setConfig({ ...config, sshPassword: e.target.value })}
+              placeholder="guardada en el llavero del sistema"
+              className="mt-2 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm normal-case tracking-normal text-white outline-none focus:border-[#e50914]/60"
+            />
+          </label>
+          <label className="mt-3 block text-[11px] font-semibold uppercase tracking-[0.2em] text-gray-400">
+            Ruta remota
+            <input
+              value={config.remoteRoot ?? ""}
+              onChange={(e) => setConfig({ ...config, remoteRoot: e.target.value })}
+              placeholder="/media/sh4dow-server/Miteve/stream"
+              className="mt-2 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm normal-case tracking-normal text-white outline-none focus:border-[#e50914]/60"
+            />
+          </label>
+        </div>
 
         {error && (
           <p className="mt-4 rounded-lg border border-[#e50914]/30 bg-[#e50914]/10 px-3 py-2 text-sm text-red-300">

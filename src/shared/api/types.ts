@@ -146,4 +146,9 @@ export interface TmdbDetails {
 export interface AppConfig {
   apiBaseUrl: string | null;
   tmdbApiKey: string | null;
+  sshHost: string | null;
+  sshPort: number | null;
+  sshUser: string | null;
+  remoteRoot: string | null;
+  sshPassword: string | null;
 }

@@ -290,11 +290,12 @@ impl Run {
     }
 
     async fn sidecar(&self, program: &str, args: &[String]) -> Result<(), AppError> {
-        let command = self
-            .app
-            .shell()
-            .sidecar(program)
-            .map_err(|e| AppError::Config(format!("sidecar {program} not available: {e}")))?;
+        // Prefer the bundled sidecar; fall back to the program on PATH during
+        // development so the pipeline can run before binaries are packaged.
+        let command = match self.app.shell().sidecar(program) {
+            Ok(command) => command,
+            Err(_) => self.app.shell().command(program),
+        };
         let output = command
             .args(args)
             .output()
@@ -446,17 +447,32 @@ async fn execute(
     } else {
         let extract_dir = run.workdir.join("extracted");
         std::fs::create_dir_all(&extract_dir)?;
-        run.sidecar(
-            "unrar",
-            &[
-                "x".into(),
-                "-pcc".into(),
-                "-o+".into(),
-                dest.display().to_string(),
-                format!("{}\\", extract_dir.display()),
-            ],
-        )
-        .await?;
+        let unrar = run
+            .sidecar(
+                "unrar",
+                &[
+                    "x".into(),
+                    "-pcc".into(),
+                    "-o+".into(),
+                    dest.display().to_string(),
+                    format!("{}\\", extract_dir.display()),
+                ],
+            )
+            .await;
+        if unrar.is_err() {
+            run.handle.push_log("unrar not available, trying 7z");
+            run.sidecar(
+                "7z",
+                &[
+                    "x".into(),
+                    "-pcc".into(),
+                    "-y".into(),
+                    format!("-o{}", extract_dir.display()),
+                    dest.display().to_string(),
+                ],
+            )
+            .await?;
+        }
         let media = find_media(&extract_dir)
             .ok_or_else(|| AppError::NotFound("no media file inside the archive".into()))?;
         run.handle.push_log(format!("extracted: {}", media.display()));
@@ -579,26 +595,26 @@ async fn execute(
     }
     run.step_done(Step::Verify, "local DASH layout is complete");
 
-    // 8. Upload (miteve-api handles the server-side copy)
+    // 8. Upload (direct SFTP to the streaming server, same layout as miteve-api)
     run.step_start(Step::Upload, "uploading to the server")?;
     let api = ApiClient::with_session(&run.config)?;
-    let remote_name = if run.series {
+    let remote_rel = if run.series {
         format!("{}/season-{}/episode-{}", run.slug, run.input.season.unwrap_or(1), run.input.episode.unwrap_or(1))
     } else {
         run.slug.clone()
     };
-    match api.upload_to_server(&remote_name).await {
-        Ok(response) => {
-            run.handle.push_log(format!("upload: {}", response.message));
-            run.step_done(Step::Upload, "uploaded");
-        }
-        Err(error) => {
-            run.handle.push_log(format!(
-                "upload is not available yet on miteve-api (pending endpoint decision): {error}"
-            ));
-            return Err(error);
-        }
-    }
+    let dash_dir = run.workdir.join(&run.slug);
+    let upload_config = run.config.clone();
+    let report = tauri::async_runtime::spawn_blocking(move || {
+        super::upload::upload_dir(&upload_config, &dash_dir, &remote_rel)
+    })
+    .await
+    .map_err(|e| AppError::Network(format!("upload task failed: {e}")))??;
+    run.handle.push_log(format!(
+        "uploaded {} files ({} bytes) to {}",
+        report.files, report.bytes, report.remote_path
+    ));
+    run.step_done(Step::Upload, "uploaded");
 
     // 9. Register (content + seasons + suggestion status)
     run.step_start(Step::Register, "registering content")?;
