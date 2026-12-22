@@ -204,6 +204,8 @@ pub struct StartPipelineInput {
     #[serde(default)]
     pub from_step: Option<String>,
     #[serde(default)]
+    pub to_step: Option<String>,
+    #[serde(default)]
     pub audio_track: Option<u32>,
     #[serde(default)]
     pub subtitle_track: Option<u32>,
@@ -273,6 +275,7 @@ struct Run {
     media: Option<PathBuf>,
     scrape: Option<ScrapeResult>,
     skip_before: usize,
+    skip_after: usize,
 }
 
 fn step_id(step: &Step) -> &'static str {
@@ -294,7 +297,14 @@ impl Run {
         if self.handle.is_cancelled() {
             return Err(AppError::Network("cancelled".into()));
         }
-        if Step::ALL.iter().position(|candidate| candidate == &step).unwrap_or(0) < self.skip_before {
+        if Step::ALL.iter().position(|candidate| candidate == &step).unwrap_or(0) < self.skip_before
+        {
+            self.handle.set_step(step, StepStatusKind::Skipped, Some("omitido".into()));
+            emit(&self.app, &self.handle);
+            return Ok(false);
+        }
+        if Step::ALL.iter().position(|candidate| candidate == &step).unwrap_or(0) > self.skip_after
+        {
             self.handle.set_step(step, StepStatusKind::Skipped, Some("omitido".into()));
             emit(&self.app, &self.handle);
             return Ok(false);
@@ -487,6 +497,11 @@ async fn execute(
             .as_deref()
             .and_then(|id| Step::ALL.iter().position(|step| step_id(step) == id))
             .unwrap_or(0),
+        skip_after: input
+            .to_step
+            .as_deref()
+            .and_then(|id| Step::ALL.iter().position(|step| step_id(step) == id))
+            .unwrap_or(usize::MAX),
     };
 
     // 1. Scrape

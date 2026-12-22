@@ -294,46 +294,70 @@ export function PipelinePage() {
           }))
         : [],
     );
+    const stepMajor = episodes.length > 1;
+    const stepGroups: Array<[string, string]> = [
+      ["scrape", "download"],
+      ["decompress", "decompress"],
+      ["transcode1080", "packageDash"],
+      ["verify", "upload"],
+      ["register", "register"],
+    ];
+    const startGroup = fromStep
+      ? Math.max(stepGroups.findIndex(([candidate]) => candidate === fromStep), 0)
+      : 0;
+    const groups: Array<[string | null, string | null]> = stepMajor
+      ? stepGroups.slice(startGroup)
+      : [[fromStep ?? null, null]];
+    const total = episodes.length * groups.length;
+    let done = 0;
     try {
-      for (const [index, [epSeason, epEpisode]] of episodes.entries()) {
-        if (chainRef.current.cancelled) break;
-        setChainInfo(episodes.length > 1 ? { index: index + 1, total: episodes.length } : null);
-        setDownloadItems((items) =>
-          items.map((item, position) =>
-            position === index ? { ...item, status: "running" as const } : item,
-          ),
-        );
-        const jobId = await commands.startPipeline({
-          reportId: id,
-          tmdbId,
-          title: tmdb?.title ?? `TMDB #${tmdbId}`,
-          contentType,
-          year: tmdb?.year ?? null,
-          season: isSeries ? epSeason : null,
-          episode: isSeries ? epEpisode : null,
-          customTitle: customTitle.trim() || null,
-          fromStep: fromStep ?? null,
-          audioTrack: Number(audioTrack) || 0,
-          subtitleTrack: Number(subtitleTrack) || 0,
-        });
-        const started = await commands.getJob(jobId);
-        if (started) setJob(started);
-        const final = episodes.length > 1 ? await waitForDone(jobId) : started;
-        if (final) {
-          const downloadState = final.steps.find((stepState) => stepState.step === "download");
-          const failed = final.status === "failed" || downloadState?.status === "error";
-          setDownloadItems((items) =>
-            items.map((item, position) =>
-              position === index
-                ? {
-                    ...item,
-                    status: failed ? ("error" as const) : ("success" as const),
-                    message: downloadState?.message ?? undefined,
-                  }
-                : item,
-            ),
-          );
+      // Step-major like the web/API: every episode goes through one group before the next.
+      for (const [first, last] of groups) {
+        for (const [index, [epSeason, epEpisode]] of episodes.entries()) {
+          if (chainRef.current.cancelled) break;
+          done += 1;
+          setChainInfo(stepMajor ? { index: done, total } : null);
+          if (stepMajor && first === "scrape") {
+            setDownloadItems((items) =>
+              items.map((item, position) =>
+                position === index ? { ...item, status: "running" as const } : item,
+              ),
+            );
+          }
+          const jobId = await commands.startPipeline({
+            reportId: id,
+            tmdbId,
+            title: tmdb?.title ?? `TMDB #${tmdbId}`,
+            contentType,
+            year: tmdb?.year ?? null,
+            season: isSeries ? epSeason : null,
+            episode: isSeries ? epEpisode : null,
+            customTitle: customTitle.trim() || null,
+            fromStep: first,
+            toStep: last,
+            audioTrack: Number(audioTrack) || 0,
+            subtitleTrack: Number(subtitleTrack) || 0,
+          });
+          const started = await commands.getJob(jobId);
+          if (started) setJob(started);
+          const final = stepMajor ? await waitForDone(jobId) : started;
+          if (final && stepMajor && first === "scrape") {
+            const downloadState = final.steps.find((stepState) => stepState.step === "download");
+            const failed = final.status === "failed" || downloadState?.status === "error";
+            setDownloadItems((items) =>
+              items.map((item, position) =>
+                position === index
+                  ? {
+                      ...item,
+                      status: failed ? ("error" as const) : ("success" as const),
+                      message: downloadState?.message ?? undefined,
+                    }
+                  : item,
+              ),
+            );
+          }
         }
+        if (chainRef.current.cancelled) break;
       }
     } catch (err) {
       toast.error(friendlyError(err));

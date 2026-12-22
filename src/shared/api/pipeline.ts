@@ -47,6 +47,7 @@ export interface StartPipelineInput {
   episode?: number | null;
   customTitle?: string | null;
   fromStep?: string | null;
+  toStep?: string | null;
   audioTrack?: number | null;
   subtitleTrack?: number | null;
 }
