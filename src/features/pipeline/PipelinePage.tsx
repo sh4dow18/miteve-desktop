@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { listen } from "@tauri-apps/api/event";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { toast } from "sonner";
 import {
   ArrowLeft,
+  ArrowRight,
   CalendarDays,
   CheckCircle2,
   Database,
@@ -22,7 +24,7 @@ import {
 } from "lucide-react";
 
 import { commands } from "../../shared/api/client";
-import type { PipelineJob, PipelineStep, PipelineStepStatus } from "../../shared/api/pipeline";
+import type { PipelineJob, PipelineStep, PipelineStepStatus, WorkFileStatus } from "../../shared/api/pipeline";
 import type { AppConfig, SuggestedContentReport, TmdbDetails } from "../../shared/api/types";
 import { friendlyError } from "../../shared/lib/errors";
 import { STATUSES } from "../suggestions/SuggestionCard";
@@ -130,6 +132,10 @@ export function PipelinePage() {
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [customTitle, setCustomTitle] = useState("");
   const [slugPreview, setSlugPreview] = useState("");
+  const [rarCheck, setRarCheck] = useState<{ checking: boolean; results: WorkFileStatus[] }>({
+    checking: false,
+    results: [],
+  });
   const [season, setSeason] = useState("1");
   const [episode, setEpisode] = useState("1");
   const [seasonEnd, setSeasonEnd] = useState("1");
@@ -304,12 +310,42 @@ export function PipelinePage() {
     }
   };
 
+  const verifyRars = async () => {
+    const episodes = buildEpisodes();
+    if (episodes.length === 0) return;
+    setRarCheck({ checking: true, results: [] });
+    try {
+      const results: WorkFileStatus[] = [];
+      for (const [epSeason, epEpisode] of episodes) {
+        const filenames = isSeries
+          ? [`${slugPreview || "slug"}/season-${epSeason}/episode-${epEpisode}.rar`]
+          : [`${slugPreview || "slug"}.rar`];
+        const checked = await commands.checkWorkFiles(
+          id,
+          isSeries ? epSeason : null,
+          isSeries ? epEpisode : null,
+          filenames,
+        );
+        results.push(...checked);
+      }
+      setRarCheck({ checking: false, results });
+    } catch (err) {
+      setRarCheck({ checking: false, results: [] });
+      toast.error(friendlyError(err));
+    }
+  };
+
   const status = suggestion
     ? STATUSES.find((option) => option.id === suggestion.statusId) ?? STATUSES[0]
     : null;
   const reportedAt = suggestion
     ? new Date(suggestion.reportedAt).toLocaleString("es-ES", { dateStyle: "medium" })
     : "";
+  const rarAllExist = rarCheck.results.length > 0 && rarCheck.results.every((item) => item.exists);
+  const expectedRarCount = isSeries
+    ? Math.max(1, Math.max(Number(episodeEnd) || 1, 1) - Math.max(Number(episode) || 1, 1) + 1)
+    : 1;
+  const downloadStepState = job?.steps.find((state) => state.step === "download");
 
   return (
     <div className="min-h-screen bg-background px-6 py-6 text-white">
@@ -498,11 +534,37 @@ export function PipelinePage() {
                     </p>
                   )}
                   {group.key === "download" && (
-                    <p className="font-mono text-[11px] text-gray-500">
-                      Esperado: 1 archivo (
-                      {slugPreview || "slug"}
-                      {isSeries ? `/season-${season}/episode-${episode}` : ""}.rar)
-                    </p>
+                    <div className="flex flex-wrap items-center gap-3 rounded-lg border border-white/10 bg-white/[0.02] px-3 py-2 text-[11px] text-gray-400">
+                      <FileArchive className="h-4 w-4 shrink-0 text-amber-300" />
+                      {rarCheck.checking ? (
+                        <span className="text-amber-300">Verificando rars existentes...</span>
+                      ) : rarCheck.results.length === 0 ? (
+                        <span className="font-mono">
+                          Esperado: {expectedRarCount} rar(s) (
+                          {isSeries
+                            ? `${slugPreview || "slug"}/season-X/episode-Y.rar`
+                            : `${slugPreview || "slug"}.rar`}
+                          )
+                        </span>
+                      ) : rarAllExist ? (
+                        <span className="text-emerald-300">
+                          Rars ya existentes: {rarCheck.results.length} archivo(s) — puedes continuar
+                        </span>
+                      ) : (
+                        <span className="text-amber-300">
+                          {rarCheck.results.filter((item) => item.exists).length}/
+                          {rarCheck.results.length} rars existentes
+                        </span>
+                      )}
+                      <button
+                        onClick={() => void verifyRars()}
+                        disabled={rarCheck.checking || running || !tmdbId}
+                        className="ml-auto inline-flex items-center gap-1.5 rounded-md border border-white/10 px-2.5 py-1 text-[11px] text-gray-300 hover:bg-white/5 disabled:opacity-50"
+                      >
+                        <RefreshCw className={`h-3 w-3 ${rarCheck.checking ? "animate-spin" : ""}`} />
+                        Verificar rars
+                      </button>
+                    </div>
                   )}
                   <div className="flex flex-wrap items-center gap-2 pt-1">
                     <button
@@ -521,7 +583,48 @@ export function PipelinePage() {
                         <CheckCircle2 className="h-3.5 w-3.5" /> Ya tengo los archivos — Continuar
                       </button>
                     )}
+                    {group.key === "download" && rarAllExist && (
+                      <button
+                        onClick={() => void start("decompress")}
+                        disabled={starting || running}
+                        className="inline-flex items-center gap-2 rounded-lg bg-gradient-to-r from-emerald-600 to-emerald-500 px-4 py-1.5 text-sm font-semibold text-white hover:brightness-110 disabled:opacity-50"
+                      >
+                        <ArrowRight className="h-3.5 w-3.5" /> Continuar a Descomprimir
+                      </button>
+                    )}
                   </div>
+                  {group.key === "download" && downloadStepState?.status === "error" && (
+                    <div className="rounded-xl border border-amber-500/20 bg-gradient-to-r from-amber-500/10 to-orange-500/5 p-4">
+                      <p className="text-sm font-semibold text-amber-200">
+                        No se pudo obtener el contenido automáticamente
+                      </p>
+                      <p className="mt-1 text-xs text-amber-100/70">
+                        El scraper no encontró el archivo. Puedes buscarlo manualmente en estas páginas y
+                        colocarlo en la carpeta destino.
+                      </p>
+                      <div className="mt-3 flex flex-wrap gap-2">
+                        <button
+                          onClick={() => void openUrl("https://zona-leros.com")}
+                          className="rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-xs text-white hover:bg-white/10"
+                        >
+                          zona-leros.com
+                        </button>
+                        <button
+                          onClick={() => void openUrl("https://www.gatonplayseries.com")}
+                          className="rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-xs text-zinc-300 hover:bg-white/10"
+                        >
+                          gatonplayseries.com
+                        </button>
+                      </div>
+                      <button
+                        onClick={() => void start("decompress")}
+                        disabled={starting || running}
+                        className="mt-3 w-full rounded-lg bg-gradient-to-r from-emerald-600 to-emerald-500 px-4 py-2 text-sm font-semibold text-white hover:brightness-110 disabled:opacity-50"
+                      >
+                        Ya está en la carpeta destino — Continuar
+                      </button>
+                    </div>
+                  )}
                 </div>
               </section>
             );

@@ -31,6 +31,12 @@ export interface PipelineJob {
   workdir: string;
 }
 
+export interface WorkFileStatus {
+  filename: string;
+  exists: boolean;
+  size: number;
+}
+
 export interface StartPipelineInput {
   reportId: number;
   tmdbId: number;

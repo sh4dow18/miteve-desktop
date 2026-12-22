@@ -1,8 +1,8 @@
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 use crate::services::{
     config::ConfigState,
-    pipeline::{JobRegistry, PipelineJob, StartPipelineInput},
+    pipeline::{workdir_for, JobRegistry, PipelineJob, StartPipelineInput},
 };
 
 #[tauri::command]
@@ -41,4 +41,38 @@ pub fn cancel_job(registry: State<'_, JobRegistry>, job_id: String) -> bool {
         }
         None => false,
     }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkFileStatus {
+    pub filename: String,
+    pub exists: bool,
+    pub size: u64,
+}
+
+#[tauri::command]
+pub fn check_work_files(
+    app: AppHandle,
+    report_id: u32,
+    season: Option<u32>,
+    episode: Option<u32>,
+    filenames: Vec<String>,
+) -> Result<Vec<WorkFileStatus>, String> {
+    let app_data = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("cannot resolve app data dir: {e}"))?;
+    let workdir = workdir_for(&app_data, report_id, season, episode);
+    Ok(filenames
+        .into_iter()
+        .map(|filename| {
+            let metadata = std::fs::metadata(workdir.join(&filename)).ok();
+            WorkFileStatus {
+                exists: metadata.is_some(),
+                size: metadata.map(|meta| meta.len()).unwrap_or(0),
+                filename,
+            }
+        })
+        .collect())
 }

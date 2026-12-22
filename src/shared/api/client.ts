@@ -3,7 +3,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 
-import type { PipelineJob, StartPipelineInput } from "./pipeline";
+import type { PipelineJob, StartPipelineInput, WorkFileStatus } from "./pipeline";
 import type {
   AppConfig,
   Container,
@@ -80,4 +80,10 @@ export const commands = {
   getJob: (jobId: string) => invoke<PipelineJob | null>("get_job", { jobId }),
   listJobs: () => invoke<PipelineJob[]>("list_jobs"),
   cancelJob: (jobId: string) => invoke<boolean>("cancel_job", { jobId }),
+  checkWorkFiles: (
+    reportId: number,
+    season: number | null,
+    episode: number | null,
+    filenames: string[],
+  ) => invoke<WorkFileStatus[]>("check_work_files", { reportId, season, episode, filenames }),
 };

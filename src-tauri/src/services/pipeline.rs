@@ -332,6 +332,22 @@ impl Run {
     }
 }
 
+pub fn workdir_for(
+    app_data: &std::path::Path,
+    report_id: u32,
+    season: Option<u32>,
+    episode: Option<u32>,
+) -> PathBuf {
+    let mut workdir = app_data.join("work").join(report_id.to_string());
+    // Series run one job per episode: keep each episode's artifacts apart.
+    if let (Some(season), Some(episode)) = (season, episode) {
+        workdir = workdir
+            .join(format!("season-{season}"))
+            .join(format!("episode-{episode}"));
+    }
+    workdir
+}
+
 fn archive_name(download_url: &str, slug: &str, series: bool, season: Option<u32>, episode: Option<u32>) -> PathBuf {
     // Same layout as the API: {base}/{folderSlug}/season-N/episode-N.ext for
     // series and {base}/{folderSlug}.ext for movies.
@@ -418,13 +434,7 @@ async fn execute(
         .path()
         .app_data_dir()
         .map_err(|e| AppError::Config(format!("cannot resolve app data dir: {e}")))?;
-    let mut workdir = app_data.join("work").join(input.report_id.to_string());
-    // Series run one job per episode: keep each episode's artifacts apart.
-    if let (Some(season), Some(episode)) = (input.season, input.episode) {
-        workdir = workdir
-            .join(format!("season-{season}"))
-            .join(format!("episode-{episode}"));
-    }
+    let workdir = workdir_for(&app_data, input.report_id, input.season, input.episode);
     std::fs::create_dir_all(&workdir)?;
 
     let series = tmdb::is_series(&input.content_type);
