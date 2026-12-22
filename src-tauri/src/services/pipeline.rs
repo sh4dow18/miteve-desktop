@@ -877,13 +877,10 @@ async fn register(api: &ApiClient, run: &Run) -> Result<(), AppError> {
     let type_id: i64 = if run.series { 2 } else { 1 };
 
     let existing = api.get_content_by_tmdb(run.input.tmdb_id).await?;
-    let content_id = match existing {
+    let (content_id, mut request) = match existing {
         Some(content) => {
-            run.handle.push_log(format!("content exists: {}", content.id));
-            let mut request = content.to_request(false);
-            request.coming_soon = false;
-            api.update_content(&content.id, &request).await?;
-            content.id
+            run.handle.push_log(format!("content already exists (ID {}), continuing with episodes...", content.id));
+            (content.id.clone(), content.to_request(true))
         }
         None => {
             let request = ContentRequest {
@@ -899,18 +896,32 @@ async fn register(api: &ApiClient, run: &Run) -> Result<(), AppError> {
                 trailer: String::new(),
                 trailer_duration: 0,
                 end_time: None,
-                coming_soon: false,
+                coming_soon: true,
                 note: None,
                 type_id,
                 genres_list: Vec::new(),
                 container_id: 0,
                 container_position: 0,
             };
-            let created = api.create_content(&request).await?;
-            run.handle.push_log(format!("content created: {}", created.id));
-            created.id
+            match api.create_content(&request).await {
+                Ok(created) => {
+                    run.handle.push_log(format!("content created as coming soon: {}", created.id));
+                    (created.id, request)
+                }
+                Err(error) => {
+                    run.handle.push_log(format!("create failed ({error}), looking for existing content..."));
+                    match api.get_content_by_tmdb(run.input.tmdb_id).await? {
+                        Some(content) => (content.id.clone(), content.to_request(true)),
+                        None => return Err(error),
+                    }
+                }
+            }
         }
     };
+
+    request.coming_soon = false;
+    api.update_content(&content_id, &request).await?;
+    run.handle.push_log(format!("content updated (comingSoon=false): {content_id}"));
 
     if run.series {
         let season_number = run.input.season.unwrap_or(1) as i32;
