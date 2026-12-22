@@ -1,17 +1,35 @@
-//! Source discovery for the local retrieval pipeline. Ports the essential
-//! lamovie flow from miteve-api's LamovieScrapeService: WordPress search on
-//! both mirrors, best-post scoring, episode lookup, player downloads, and
-//! Mediafire direct-link resolution.
+//! Source discovery for the local retrieval pipeline. Ports miteve-api's
+//! LamovieScrapeService: WordPress search on both mirrors, browser-grade
+//! headers, Cloudflare detection with a curl fallback, pause-banner check,
+//! best-post scoring, episode lookup on the owning mirror, player downloads
+//! and Mediafire direct-link resolution.
 
+use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use reqwest::header::HeaderValue;
 use serde::Deserialize;
 use serde_json::Value;
 
 use super::{error::AppError, tmdb::is_series};
 
+pub const LAMOVIE_ORG: &str = "https://lamovie.org";
+pub const LAMOVIE_LA: &str = "https://lamovie.la";
 pub const LAMOVIE_FAST_API: &str = "https://lamovie.org/wp-api/v1";
 pub const LAMOVIE_LA_FAST_API: &str = "https://lamovie.la/wp-api/v1";
 
-const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+pub const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+const BROWSER_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8";
+const BROWSER_LANG: &str = "es-ES,es;q=0.9,en;q=0.8";
+
+const PAUSE_MARKERS: [&str; 5] = [
+    "descargas del sitio están pausadas",
+    "descargas pausadas",
+    "problema puntual en el servidor",
+    "pico de tráfico",
+    "incidencia en el centro de datos",
+];
 
 #[derive(Debug, Clone)]
 pub struct ScrapeInput {
@@ -30,6 +48,8 @@ pub struct ScrapeResult {
     pub provider: String,
     pub page_url: String,
     pub download_url: String,
+    #[serde(default)]
+    pub all_downloads: Vec<DownloadEntry>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -46,26 +66,170 @@ pub struct LamoviePost {
     pub release_date: String,
     #[serde(rename = "type", default)]
     pub kind: String,
+    /// Mirror that returned the post; ids are not interchangeable between hosts.
+    #[serde(skip)]
+    pub source_api: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, serde::Serialize)]
 pub struct DownloadEntry {
     #[serde(default)]
     pub url: String,
     #[serde(default)]
     pub url_raw: String,
+    #[serde(default)]
+    pub lang: String,
+    #[serde(default)]
+    pub quality: String,
+    #[serde(default)]
+    pub size: String,
 }
 
-fn http() -> reqwest::Client {
+pub fn http() -> reqwest::Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(reqwest::header::USER_AGENT, HeaderValue::from_static(BROWSER_UA));
+    headers.insert(reqwest::header::ACCEPT_LANGUAGE, HeaderValue::from_static(BROWSER_LANG));
+    headers.insert("Upgrade-Insecure-Requests", HeaderValue::from_static("1"));
+    headers.insert("Sec-Fetch-Dest", HeaderValue::from_static("document"));
+    headers.insert("Sec-Fetch-Mode", HeaderValue::from_static("navigate"));
+    headers.insert("Sec-Fetch-Site", HeaderValue::from_static("none"));
+    headers.insert(reqwest::header::REFERER, HeaderValue::from_static("https://www.google.com/"));
     reqwest::Client::builder()
-        .user_agent(BROWSER_UA)
+        .default_headers(headers)
+        .redirect(reqwest::redirect::Policy::limited(10))
         .build()
         .unwrap_or_default()
 }
 
+/// Same cleanup as the API: trim, drop control chars, strip surrounding
+/// quotes/brackets, trailing punctuation, and encode spaces.
+pub fn clean_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let trimmed = trimmed.trim_matches(|c: char| matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']'));
+    let trimmed = trimmed.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | '!' | ')'));
+    let cleaned: String = trimmed
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\t') && !c.is_control())
+        .collect();
+    cleaned.replace(' ', "%20")
+}
+
+pub fn is_cloudflare_challenge(body: &str) -> bool {
+    body.contains("<title>Just a moment")
+        || body.contains("Checking if the site connection is secure")
+        || (body.contains("cf-mitigated") && body.contains("cloudflare") && body.len() < 20_000)
+}
+
+fn curl_get(url: &str) -> Result<String, AppError> {
+    let accept = format!("Accept: {BROWSER_ACCEPT}");
+    let language = format!("Accept-Language: {BROWSER_LANG}");
+    let output = Command::new("curl")
+        .args([
+            "-s", "-L", "--http2", "--compressed",
+            "-A", BROWSER_UA,
+            "-H", &accept,
+            "-H", &language,
+            "-H", "Upgrade-Insecure-Requests: 1",
+            "-H", "Sec-Fetch-Dest: document",
+            "-H", "Sec-Fetch-Mode: navigate",
+            "-H", "Sec-Fetch-Site: none",
+            "-H", "Referer: https://www.google.com/",
+            "--max-time", "25",
+            url,
+        ])
+        .env("LC_ALL", "C")
+        .output()
+        .map_err(|e| AppError::Unavailable(format!("curl no disponible: {e}")))?;
+    if !output.status.success() {
+        return Err(AppError::Unavailable(format!("curl falló para {url}")));
+    }
+    let body = String::from_utf8_lossy(&output.stdout).to_string();
+    if body.trim().is_empty() {
+        return Err(AppError::Unavailable(format!("curl devolvió vacío para {url}")));
+    }
+    if is_cloudflare_challenge(&body) {
+        return Err(AppError::Unavailable(format!("Cloudflare bloqueó {url} incluso con curl")));
+    }
+    Ok(body)
+}
+
+/// GET with the browser header set: 2xx body (Cloudflare challenge → curl
+/// fallback), 404 → NotFound, 403/429/5xx-like → curl fallback.
+pub async fn http_get(client: &reqwest::Client, url: &str, accept: &str) -> Result<String, AppError> {
+    let response = client
+        .get(url)
+        .header(reqwest::header::ACCEPT, accept)
+        .send()
+        .await
+        .map_err(|e| AppError::Network(e.to_string()))?;
+    let status = response.status();
+    if status.is_success() {
+        let body = response
+            .text()
+            .await
+            .map_err(|e| AppError::Network(e.to_string()))?;
+        if is_cloudflare_challenge(&body) {
+            return curl_get(url);
+        }
+        return Ok(body);
+    }
+    if status.as_u16() == 404 {
+        return Err(AppError::NotFound(format!("{url} (HTTP 404)")));
+    }
+    match status.as_u16() {
+        403 | 429 | 503 | 520 | 521 | 522 | 523 | 524 => curl_get(url),
+        code => Err(AppError::Unavailable(format!("Error HTTP {code} en {url}"))),
+    }
+}
+
+/// The mirrors sometimes pause downloads; cached for 90 s like the API.
+pub async fn downloads_paused(client: &reqwest::Client) -> bool {
+    type Cache = Mutex<Option<(Instant, bool)>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Some((checked_at, paused)) = cache.lock().ok().and_then(|c| *c) {
+        if checked_at.elapsed() < Duration::from_secs(90) {
+            return paused;
+        }
+    }
+    let mut paused = false;
+    for host in [LAMOVIE_ORG, LAMOVIE_LA] {
+        let body = match client
+            .get(host)
+            .header(reqwest::header::ACCEPT, "text/html")
+            .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
+            .send()
+            .await
+        {
+            Ok(response) => response.text().await.unwrap_or_default(),
+            Err(_) => String::new(),
+        }
+        .to_lowercase();
+        if PAUSE_MARKERS.iter().any(|marker| body.contains(marker)) {
+            paused = true;
+            break;
+        }
+    }
+    if let Ok(mut slot) = cache.lock() {
+        *slot = Some((Instant::now(), paused));
+    }
+    paused
+}
+
 pub fn lamovie_is_series(kind: &str) -> bool {
     let normalized = kind.to_lowercase();
-    normalized.contains("serie") || normalized.contains("tv") || normalized.contains("anime")
+    matches!(
+        normalized.as_str(),
+        "tvshows" | "series" | "tv" | "animes" | "anime"
+    ) || normalized.contains("serie")
+}
+
+fn allowed_types(want_series: bool) -> &'static [&'static str] {
+    if want_series {
+        &["tvshows", "tvshow", "tv", "series", "serie", "animes", "anime"]
+    } else {
+        &["movies", "movie", "pelicula", "peliculas", "animes", "anime"]
+    }
 }
 
 pub fn normalize(text: &str) -> String {
@@ -82,9 +246,13 @@ pub fn pick_best_post<'a>(
     want_series: bool,
 ) -> Option<&'a LamoviePost> {
     let norm_title = normalize(tmdb_title);
+    let allowed = allowed_types(want_series);
     let mut best = None;
     let mut best_score: i32 = -1;
     for post in posts {
+        if !allowed.contains(&post.kind.to_lowercase().as_str()) {
+            continue;
+        }
         let title = normalize(&post.title);
         let original = normalize(&post.original_title);
         let slug = normalize(&post.slug);
@@ -133,6 +301,25 @@ pub fn entry_priority(entry: &DownloadEntry) -> u8 {
     }
 }
 
+pub fn is_latino_lang(lang: &str) -> bool {
+    let lang = lang.to_lowercase();
+    ["latino", "latin", "latín", "dobl"].iter().any(|tag| lang.contains(tag))
+}
+
+/// Prefer latino entries, then mediafire > mega > torrent > other.
+pub fn pick_entry(entries: &[DownloadEntry]) -> Option<&DownloadEntry> {
+    let latino: Vec<&DownloadEntry> = entries
+        .iter()
+        .filter(|entry| is_latino_lang(&entry.lang))
+        .collect();
+    let pool: Vec<&DownloadEntry> = if latino.is_empty() {
+        entries.iter().collect()
+    } else {
+        latino
+    };
+    pool.into_iter().min_by_key(|entry| entry_priority(entry))
+}
+
 pub fn best_entry(entries: &[DownloadEntry]) -> Option<&DownloadEntry> {
     entries.iter().min_by_key(|entry| entry_priority(entry))
 }
@@ -170,7 +357,7 @@ pub async fn search_lamovie(
             ("q", title),
             ("postsPerPage", "10"),
         ])
-        .header("Accept", "application/json")
+        .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await
         .map_err(|e| AppError::Network(e.to_string()))?;
@@ -188,7 +375,11 @@ pub async fn search_lamovie(
         .unwrap_or_default();
     Ok(posts
         .into_iter()
-        .filter_map(|post| serde_json::from_value(post).ok())
+        .filter_map(|post| serde_json::from_value::<LamoviePost>(post).ok())
+        .map(|mut post| {
+            post.source_api = fast_api.to_string();
+            post
+        })
         .collect())
 }
 
@@ -207,7 +398,7 @@ pub async fn find_episode_post(
             ("page", "1".to_string()),
             ("postsPerPage", "50".to_string()),
         ])
-        .header("Accept", "application/json")
+        .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await
         .map_err(|e| AppError::Network(e.to_string()))?;
@@ -241,7 +432,7 @@ pub async fn fetch_player(
     let response = client
         .get(format!("{fast_api}/player"))
         .query(&[("postId", post_id.to_string()), ("demo", "0".to_string())])
-        .header("Accept", "application/json")
+        .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await
         .map_err(|e| AppError::Network(e.to_string()))?;
@@ -263,25 +454,16 @@ pub async fn fetch_player(
         .collect())
 }
 
-pub async fn resolve_mediafire(
-    client: &reqwest::Client,
-    page_url: &str,
-) -> Result<String, AppError> {
-    let response = client
-        .get(page_url)
-        .header("Referer", "https://www.google.com/")
-        .send()
-        .await
-        .map_err(|e| AppError::Network(e.to_string()))?;
-    if !response.status().is_success() {
-        return Err(AppError::Unavailable(format!("mediafire HTTP {}", response.status())));
+/// Resolve a Mediafire share page to its direct download link.
+pub async fn resolve_mediafire(client: &reqwest::Client, page_url: &str) -> Result<String, AppError> {
+    let url = clean_url(page_url);
+    if !url.to_lowercase().contains("mediafire.com") {
+        return Err(AppError::Config("URL no es de mediafire".into()));
     }
-    let body = response
-        .text()
-        .await
-        .map_err(|e| AppError::Network(e.to_string()))?;
-    extract_mediafire_direct(&body)
-        .ok_or_else(|| AppError::NotFound(format!("no direct Mediafire link in {page_url}")))
+    let body = http_get(client, &url, BROWSER_ACCEPT).await?;
+    let direct = extract_mediafire_direct(&body)
+        .ok_or_else(|| AppError::NotFound(format!("Mediafire direct link in {url}")))?;
+    Ok(clean_url(&direct.replace("&amp;", "&")))
 }
 
 /// Full discovery for one report: lamovie (org, then la) is the only provider
@@ -293,46 +475,64 @@ pub async fn find_source(
     let client = http();
     let want_series = is_series(&input.content_type);
 
-    let mut found: Option<(&str, LamoviePost)> = None;
-    let mut last_error: Option<AppError> = None;
-    for fast_api in [LAMOVIE_FAST_API, LAMOVIE_LA_FAST_API] {
+    if downloads_paused(&client).await {
+        return Err(AppError::Unavailable(
+            "las descargas de lamovie están pausadas temporalmente".into(),
+        ));
+    }
+
+    let mut attempts: Vec<String> = Vec::new();
+    let mut posts: Vec<LamoviePost> = Vec::new();
+    for (fast_api, label) in [(LAMOVIE_FAST_API, "lamovie"), (LAMOVIE_LA_FAST_API, "lamovie.la")] {
         match search_lamovie(&client, fast_api, &input.title).await {
-            Ok(posts) => {
-                if let Some(post) = pick_best_post(&posts, &input.title, input.year.as_deref(), want_series) {
-                    found = Some((fast_api, post.clone()));
-                    break;
-                }
+            Ok(found) => {
+                attempts.push(format!("{label}: {} resultado(s)", found.len()));
+                posts.extend(found);
             }
-            Err(error) => last_error = Some(error),
+            Err(error) => attempts.push(format!("{label}: error - {error}")),
+        }
+        if posts.len() >= 10 {
+            break;
         }
     }
-    let (fast_api, post) = found.ok_or_else(|| {
-        last_error.unwrap_or_else(|| AppError::NotFound(format!("no source found for '{}'", input.title)))
-    })?;
 
-    let post_id = if want_series {
+    let picked = pick_best_post(&posts, &input.title, input.year.as_deref(), want_series);
+    let post = picked.ok_or_else(|| {
+        AppError::NotFound(format!(
+            "no source found for '{}' ({})",
+            input.title,
+            attempts.join("; ")
+        ))
+    })?.clone();
+
+    let fast_api = post.source_api.clone();
+    let post_id = if lamovie_is_series(&post.kind) {
         let (season, episode) = match (input.season, input.episode) {
             (Some(season), Some(episode)) => (season, episode),
             _ => return Err(AppError::Config("season and episode are required for series".into())),
         };
-        find_episode_post(&client, fast_api, post.id, season, episode)
+        find_episode_post(&client, &fast_api, post.id, season, episode)
             .await?
-            .ok_or_else(|| AppError::NotFound(format!("episode S{season}E{episode} not found for '{}'", input.title)))?
+            .ok_or_else(|| {
+                AppError::NotFound(format!("episode S{season}E{episode} not found for '{}'", input.title))
+            })?
     } else {
         post.id
     };
 
-    let entries = fetch_player(&client, fast_api, post_id).await?;
-    let entry = best_entry(&entries)
+    let entries = fetch_player(&client, &fast_api, post_id).await?;
+    let entry = pick_entry(&entries)
         .ok_or_else(|| AppError::NotFound("the player returned no download links".into()))?;
     let raw = if entry.url_raw.is_empty() { entry.url.clone() } else { entry.url_raw.clone() };
 
-    let download_url = if raw.contains("mediafire.com") {
-        resolve_mediafire(&client, &raw).await?
+    let download_url = if raw.to_lowercase().contains("mediafire.com") {
+        match resolve_mediafire(&client, &raw).await {
+            Ok(direct) => direct,
+            Err(error) => return Err(error),
+        }
     } else if raw.starts_with("magnet:") || raw.ends_with(".torrent") {
-        return Err(AppError::Unavailable(
-            "torrent downloads are not supported by the desktop pipeline yet".into(),
-        ));
+        // The download step can still use the torrent through aria2c.
+        raw.clone()
     } else {
         raw.clone()
     };
@@ -341,6 +541,7 @@ pub async fn find_source(
         provider: if fast_api.contains(".la") { "lamovie.la".into() } else { "lamovie".into() },
         page_url: raw,
         download_url,
+        all_downloads: entries,
     })
 }
 
@@ -356,6 +557,7 @@ mod tests {
             slug: title.to_lowercase().replace(' ', "-"),
             release_date: format!("{year}-01-01"),
             kind: kind.into(),
+            source_api: LAMOVIE_FAST_API.into(),
         }
     }
 
@@ -385,11 +587,20 @@ mod tests {
     #[test]
     fn prioritizes_mediafire_entries() {
         let entries = vec![
-            DownloadEntry { url: "https://mega.nz/file/x".into(), url_raw: String::new() },
-            DownloadEntry { url: "https://www.mediafire.com/file/x".into(), url_raw: String::new() },
-            DownloadEntry { url: "magnet:?xt=urn:btih:x".into(), url_raw: String::new() },
+            DownloadEntry { url: "https://mega.nz/file/x".into(), ..Default::default() },
+            DownloadEntry { url: "https://www.mediafire.com/file/x".into(), ..Default::default() },
+            DownloadEntry { url: "magnet:?xt=urn:btih:x".into(), ..Default::default() },
         ];
         assert_eq!(best_entry(&entries).unwrap().url, "https://www.mediafire.com/file/x");
+    }
+
+    #[test]
+    fn prefers_latino_entries() {
+        let entries = vec![
+            DownloadEntry { url: "https://www.mediafire.com/file/jp".into(), lang: "Japonés".into(), ..Default::default() },
+            DownloadEntry { url: "https://www.mediafire.com/file/es".into(), lang: "Latino".into(), ..Default::default() },
+        ];
+        assert_eq!(pick_entry(&entries).unwrap().url, "https://www.mediafire.com/file/es");
     }
 
     #[test]
@@ -400,5 +611,18 @@ mod tests {
             Some("https://download123.mediafire.com/file/abc/movie.rar")
         );
         assert!(extract_mediafire_direct("<html>nothing</html>").is_none());
+    }
+
+    #[test]
+    fn cleans_urls_like_the_api() {
+        assert_eq!(clean_url(" https://x.com/a b\r\n"), "https://x.com/a%20b");
+        assert_eq!(clean_url("(https://x.com/f)."), "https://x.com/f");
+    }
+
+    #[test]
+    fn detects_cloudflare_challenges() {
+        assert!(is_cloudflare_challenge("<title>Just a moment...</title>"));
+        assert!(is_cloudflare_challenge("Checking if the site connection is secure"));
+        assert!(!is_cloudflare_challenge("<html>ok</html>"));
     }
 }
