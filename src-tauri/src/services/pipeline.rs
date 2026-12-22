@@ -408,6 +408,22 @@ fn find_media(dir: &Path) -> Option<PathBuf> {
     best
 }
 
+fn is_video(path: &Path) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    matches!(ext.as_str(), "mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "webm")
+}
+
+fn dir_names(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn patch_subs_mpd(mpd: &Path, subs: &Path) -> Result<(), AppError> {
     if !subs.exists() {
         return Ok(());
@@ -533,7 +549,10 @@ async fn execute(
             run.media = Some(archive.clone());
             run.step_skip(Step::Decompress, "the source is already a media file");
         } else {
-            let extract_dir = run.workdir.join("extracted");
+            let extract_dir = archive
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| run.workdir.clone());
             std::fs::create_dir_all(&extract_dir)?;
             let unrar = run
                 .sidecar(
@@ -543,7 +562,6 @@ async fn execute(
                         "-pcc".into(),
                         "-o+".into(),
                         archive.display().to_string(),
-                        format!("{}\\", extract_dir.display()),
                     ],
                 )
                 .await;
@@ -561,8 +579,81 @@ async fn execute(
                 )
                 .await?;
             }
-            let media = find_media(&extract_dir)
-                .ok_or_else(|| AppError::NotFound("no media file inside the archive".into()))?;
+            let rar_base = archive
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "archive".into());
+            let names_before: Vec<String> = dir_names(&extract_dir);
+            let new_entries: Vec<PathBuf> = dir_names(&extract_dir)
+                .into_iter()
+                .filter(|name| !names_before.contains(name))
+                .map(|name| extract_dir.join(name))
+                .collect();
+            let media = if new_entries.len() == 1 && new_entries[0].is_file() {
+                let source = new_entries[0].clone();
+                if is_video(&source) {
+                    let target = extract_dir.join(format!("{rar_base}.mp4"));
+                    if target.exists() {
+                        let _ = std::fs::remove_file(&target);
+                    }
+                    std::fs::rename(&source, &target)?;
+                    run.handle.push_log(format!(
+                        "renamed {} -> {} (single file flow)",
+                        source.display(),
+                        target.display()
+                    ));
+                    target
+                } else {
+                    source
+                }
+            } else if new_entries.len() == 1 && new_entries[0].is_dir() {
+                let folder = new_entries[0].clone();
+                let folder_name = folder
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let named = folder.join(format!("{folder_name}.mp4"));
+                let source = if named.is_file() {
+                    Some(named)
+                } else {
+                    std::fs::read_dir(&folder).ok().and_then(|entries| {
+                        entries
+                            .flatten()
+                            .map(|entry| entry.path())
+                            .filter(|path| path.is_file())
+                            .max_by_key(|path| std::fs::metadata(path).map(|m| m.len()).unwrap_or(0))
+                    })
+                };
+                match source {
+                    Some(source) => {
+                        let target = extract_dir.join(format!("{rar_base}.mp4"));
+                        if target.exists() {
+                            let _ = std::fs::remove_file(&target);
+                        }
+                        if std::fs::rename(&source, &target).is_err() {
+                            std::fs::copy(&source, &target)?;
+                            let _ = std::fs::remove_file(&source);
+                        }
+                        run.handle.push_log(format!(
+                            "moved {} -> {} (folder flow)",
+                            source.display(),
+                            target.display()
+                        ));
+                        let _ = std::fs::remove_dir_all(&folder);
+                        run.handle.push_log(format!("removed leftover folder: {folder_name}"));
+                        target
+                    }
+                    None => {
+                        run.handle
+                            .push_log(format!("folder {folder_name} has no matching file, left intact"));
+                        find_media(&folder)
+                            .ok_or_else(|| AppError::NotFound("no media file inside the archive".into()))?
+                    }
+                }
+            } else {
+                find_media(&extract_dir)
+                    .ok_or_else(|| AppError::NotFound("no media file inside the archive".into()))?
+            };
             run.handle.push_log(format!("extracted: {}", media.display()));
             run.media = Some(media);
             run.step_done(Step::Decompress, "archive extracted");
