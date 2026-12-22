@@ -839,7 +839,13 @@ export function PipelinePage() {
                   <div className="flex flex-wrap items-center gap-2 pt-1">
                     <button
                       onClick={() => void start(group.steps[0])}
-                      disabled={starting || running || !tmdbId}
+                      disabled={
+                        starting ||
+                        running ||
+                        !tmdbId ||
+                        (index > 0 && groupStatus(job, GROUPS[index - 1].steps) !== "success")
+                      }
+                      title="Completa el paso anterior primero"
                       className="inline-flex items-center gap-2 rounded-lg bg-white px-4 py-1.5 text-sm font-semibold text-black hover:bg-gray-200 disabled:opacity-50"
                     >
                       <Play className="h-3.5 w-3.5" /> Iniciar
