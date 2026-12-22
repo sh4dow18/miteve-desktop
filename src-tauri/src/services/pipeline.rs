@@ -403,6 +403,30 @@ async fn solve_cloudflare(app: &tauri::AppHandle, url: &str) -> Result<String, A
     Err(AppError::Unavailable("Cloudflare no se resolvió a tiempo".into()))
 }
 
+/// Accepts only real media/archive files (the webview download could save an
+/// HTML error page instead of the payload).
+fn has_valid_signature(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 8];
+    let Ok(read) = file.read(&mut head) else {
+        return false;
+    };
+    if read < 4 {
+        return false;
+    }
+    matches!(
+        &head[..4],
+        [0x52, 0x61, 0x72, 0x21]      // RAR
+            | [0x50, 0x4B, 0x03, 0x04] // ZIP
+            | [0x37, 0x7A, 0xBC, 0xAF] // 7z
+            | [0x1A, 0x45, 0xDF, 0xA3] // MKV
+            | [0x52, 0x49, 0x46, 0x46] // RIFF (AVI)
+    ) || (read >= 8 && &head[4..8] == b"ftyp") // MP4
+}
+
 /// Opens the Mediafire page in a webview and waits for the user to download
 /// the file manually (Cloudflare blocks automated requests); the newest file
 /// that appears in the system Downloads folder is moved to `dest`.
@@ -435,6 +459,7 @@ async fn manual_download(
     .map_err(|e| AppError::Unavailable(format!("no se pudo abrir la ventana de descarga: {e}")))?;
 
     let mut last_size = 0;
+    let mut stable_polls = 0;
     for _ in 0..900 {
         if handle.is_cancelled() {
             let _ = window.close();
@@ -457,13 +482,22 @@ async fn manual_download(
                     return None;
                 }
                 let size = entry.metadata().ok()?.len();
-                // Only accept a file whose size stopped growing between polls.
-                if size > 1024 * 1024 && size == last_size {
-                    Some(path)
-                } else {
+                // Wait for a finished download: size stable across polls, a
+                // real archive/media signature (not an HTML error page) and no
+                // other process still holding the file open for writing.
+                if size <= 1024 * 1024 || size != last_size {
                     last_size = size;
-                    None
+                    stable_polls = 0;
+                    return None;
                 }
+                stable_polls += 1;
+                if stable_polls < 3
+                    || !has_valid_signature(&path)
+                    || std::fs::OpenOptions::new().write(true).open(&path).is_err()
+                {
+                    return None;
+                }
+                Some(path)
             });
         if let Some(path) = candidate {
             if let Some(parent) = dest.parent() {
