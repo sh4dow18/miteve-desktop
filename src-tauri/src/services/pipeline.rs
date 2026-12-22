@@ -376,8 +376,20 @@ async fn solve_cloudflare(app: &tauri::AppHandle, url: &str) -> Result<String, A
     for _ in 0..60 {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         if let Ok(cookies) = window.cookies() {
-            if let Some(cookie) = cookies.iter().find(|cookie| cookie.name() == "cf_clearance") {
-                let header = format!("cf_clearance={}", cookie.value());
+            if cookies.iter().any(|cookie| cookie.name() == "cf_clearance") {
+                // Cloudflare binds the clearance to the whole cookie set
+                // (cf_clearance + __cf_bm); send every mediafire cookie.
+                let header = cookies
+                    .iter()
+                    .filter(|cookie| {
+                        cookie
+                            .domain()
+                            .map(|domain| domain.contains("mediafire.com"))
+                            .unwrap_or(true)
+                    })
+                    .map(|cookie| format!("{}={}", cookie.name(), cookie.value()))
+                    .collect::<Vec<_>>()
+                    .join("; ");
                 let _ = window.close();
                 return Ok(header);
             }
@@ -385,6 +397,84 @@ async fn solve_cloudflare(app: &tauri::AppHandle, url: &str) -> Result<String, A
     }
     let _ = window.close();
     Err(AppError::Unavailable("Cloudflare no se resolvió a tiempo".into()))
+}
+
+/// Opens the Mediafire page in a webview and waits for the user to download
+/// the file manually (Cloudflare blocks automated requests); the newest file
+/// that appears in the system Downloads folder is moved to `dest`.
+async fn manual_download(
+    app: &tauri::AppHandle,
+    url: &str,
+    dest: &std::path::Path,
+    handle: &std::sync::Arc<JobHandle>,
+) -> Result<bool, AppError> {
+    let parsed = url
+        .parse()
+        .map_err(|e| AppError::Config(format!("invalid mediafire url: {e}")))?;
+    let downloads = app
+        .path()
+        .download_dir()
+        .map_err(|e| AppError::Config(format!("cannot resolve downloads dir: {e}")))?;
+    let before: std::collections::HashSet<std::path::PathBuf> = std::fs::read_dir(&downloads)?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .collect();
+
+    let window = tauri::WebviewWindowBuilder::new(
+        app,
+        "manual-download",
+        tauri::WebviewUrl::External(parsed),
+    )
+    .title("Descarga manual: resuelve Cloudflare")
+    .inner_size(560.0, 760.0)
+    .user_agent(scrape::BROWSER_UA)
+    .build()
+    .map_err(|e| AppError::Unavailable(format!("no se pudo abrir la ventana de descarga: {e}")))?;
+
+    let mut last_size = 0;
+    for _ in 0..900 {
+        if handle.is_cancelled() {
+            let _ = window.close();
+            return Ok(false);
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let candidate = std::fs::read_dir(&downloads)?
+            .filter_map(|entry| entry.ok())
+            .find_map(|entry| {
+                let path = entry.path();
+                if before.contains(&path) {
+                    return None;
+                }
+                let extension = path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                if !matches!(extension.as_str(), "rar" | "zip" | "7z" | "mp4" | "mkv" | "avi" | "mov") {
+                    return None;
+                }
+                let size = entry.metadata().ok()?.len();
+                // Only accept a file whose size stopped growing between polls.
+                if size > 1024 * 1024 && size == last_size {
+                    Some(path)
+                } else {
+                    last_size = size;
+                    None
+                }
+            });
+        if let Some(path) = candidate {
+            if let Some(parent) = dest.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            if tokio::fs::rename(&path, dest).await.is_err() {
+                tokio::fs::copy(&path, dest).await?;
+                let _ = tokio::fs::remove_file(&path).await;
+            }
+            let _ = window.close();
+            return Ok(true);
+        }
+    }
+    let _ = window.close();
+    Ok(false)
 }
 
 pub fn workdir_for(
@@ -550,8 +640,7 @@ async fn execute(
         if let Some(reason) = &source.fallback_reason {
             run.handle.push_log(format!("mediafire failed: {reason}"));
             if reason.to_lowercase().contains("cloudflare") {
-                run.handle
-                    .push_log("Cloudflare bloqueó Mediafire - se usa torrent como respaldo".to_string());
+                run.handle.push_log("Cloudflare bloqueó Mediafire".to_string());
                 let mediafire_page = source
                     .all_downloads
                     .iter()
@@ -568,9 +657,34 @@ async fn execute(
                                 run.handle.push_log("Cloudflare resuelto - usando Mediafire".to_string());
                                 source.download_url = direct;
                             }
-                            Err(error) => run
-                                .handle
-                                .push_log(format!("Mediafire sigue bloqueado: {error}")),
+                            Err(error) => {
+                                run.handle
+                                    .push_log(format!("Mediafire sigue bloqueado: {error}"));
+                                run.handle.push_log(
+                                    "Cloudflare requiere descarga manual - descarga el archivo en la ventana abierta"
+                                        .to_string(),
+                                );
+                                let dest = run.workdir.join(archive_name(
+                                    &source.download_url,
+                                    &run.slug,
+                                    run.series,
+                                    run.input.season,
+                                    run.input.episode,
+                                ));
+                                match manual_download(&run.app, &page, &dest, &run.handle).await {
+                                    Ok(true) => run.handle.push_log(format!(
+                                        "archivo capturado: {}",
+                                        dest.display()
+                                    )),
+                                    Ok(false) => run.handle.push_log(
+                                        "no se capturó ningún archivo - se intentará torrent"
+                                            .to_string(),
+                                    ),
+                                    Err(error) => run
+                                        .handle
+                                        .push_log(format!("descarga manual falló: {error}")),
+                                }
+                            }
                         },
                         Err(error) => run
                             .handle
