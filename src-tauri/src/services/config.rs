@@ -35,7 +35,11 @@ impl ConfigState {
             Err(e) => return Err(AppError::Io(e)),
         };
         let mut config: AppConfig = config;
-        config.ssh_password = load_ssh_password();
+        config.ssh_password = load_ssh_password().or_else(|| {
+            std::env::var("MITEVE_SSH_PASSWORD")
+                .ok()
+                .filter(|password| !password.is_empty())
+        });
         Ok(Self(Mutex::new(config)))
     }
 
