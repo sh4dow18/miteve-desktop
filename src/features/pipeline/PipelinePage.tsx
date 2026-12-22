@@ -8,6 +8,7 @@ import {
   ArrowRight,
   CalendarDays,
   CheckCircle2,
+  Clock,
   Database,
   Download,
   FileArchive,
@@ -21,6 +22,7 @@ import {
   Square,
   Tv,
   UploadCloud,
+  XCircle,
 } from "lucide-react";
 
 import { commands } from "../../shared/api/client";
@@ -142,6 +144,14 @@ export function PipelinePage() {
   const [episodeEnd, setEpisodeEnd] = useState("1");
   const chainRef = useRef({ cancelled: false });
   const [chainInfo, setChainInfo] = useState<{ index: number; total: number } | null>(null);
+  const [downloadItems, setDownloadItems] = useState<
+    Array<{
+      season: number;
+      episode: number;
+      status: "pending" | "running" | "success" | "error";
+      message?: string;
+    }>
+  >([]);
   const [job, setJob] = useState<PipelineJob | null>(null);
   const [starting, setStarting] = useState(false);
   const logsRef = useRef<HTMLPreElement>(null);
@@ -256,12 +266,12 @@ export function PipelinePage() {
   };
 
   const waitForDone = (jobId: string) =>
-    new Promise<void>((resolve) => {
+    new Promise<PipelineJob>((resolve) => {
       let unlisten: (() => void) | undefined;
       void listen<PipelineJob>("pipeline://done", (event) => {
         if (event.payload.id !== jobId) return;
         unlisten?.();
-        resolve();
+        resolve(event.payload);
       }).then((fn) => {
         unlisten = fn;
       });
@@ -272,10 +282,24 @@ export function PipelinePage() {
     if (episodes.length === 0) return;
     chainRef.current.cancelled = false;
     setStarting(true);
+    setDownloadItems(
+      isSeries && episodes.length > 1
+        ? episodes.map(([itemSeason, itemEpisode]) => ({
+            season: itemSeason,
+            episode: itemEpisode,
+            status: "pending" as const,
+          }))
+        : [],
+    );
     try {
       for (const [index, [epSeason, epEpisode]] of episodes.entries()) {
         if (chainRef.current.cancelled) break;
         setChainInfo(episodes.length > 1 ? { index: index + 1, total: episodes.length } : null);
+        setDownloadItems((items) =>
+          items.map((item, position) =>
+            position === index ? { ...item, status: "running" as const } : item,
+          ),
+        );
         const jobId = await commands.startPipeline({
           reportId: id,
           tmdbId,
@@ -289,7 +313,22 @@ export function PipelinePage() {
         });
         const started = await commands.getJob(jobId);
         if (started) setJob(started);
-        if (episodes.length > 1) await waitForDone(jobId);
+        const final = episodes.length > 1 ? await waitForDone(jobId) : started;
+        if (final) {
+          const downloadState = final.steps.find((stepState) => stepState.step === "download");
+          const failed = final.status === "failed" || downloadState?.status === "error";
+          setDownloadItems((items) =>
+            items.map((item, position) =>
+              position === index
+                ? {
+                    ...item,
+                    status: failed ? ("error" as const) : ("success" as const),
+                    message: downloadState?.message ?? undefined,
+                  }
+                : item,
+            ),
+          );
+        }
       }
     } catch (err) {
       toast.error(friendlyError(err));
@@ -532,6 +571,65 @@ export function PipelinePage() {
                     <p className="text-[11px] text-amber-300">
                       Procesando episodio {chainInfo.index} de {chainInfo.total}…
                     </p>
+                  )}
+                  {group.key === "download" && downloadItems.length > 0 && (
+                    <div className="rounded-lg border border-white/10 bg-white/[0.02] px-3 py-2">
+                      <div className="flex items-center justify-between text-[11px] text-gray-400">
+                        <span>
+                          Progreso episodios ·{" "}
+                          {downloadItems.filter((item) => item.status === "success").length}/
+                          {downloadItems.length}
+                        </span>
+                        {downloadItems.some((item) => item.status === "running") && (
+                          <span className="text-sky-300">Descargando...</span>
+                        )}
+                      </div>
+                      <ul className="mt-2 space-y-1">
+                        {downloadItems.map((item) => (
+                          <li
+                            key={`${item.season}-${item.episode}`}
+                            className={`flex items-center gap-2 rounded px-2 py-1 text-[11px] ${
+                              item.status === "running" ? "bg-sky-500/10" : ""
+                            }`}
+                          >
+                            <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono">
+                              S{item.season}E{item.episode}
+                            </span>
+                            <span
+                              className={`flex-1 truncate ${
+                                item.status === "error" ? "text-red-300" : "text-gray-500"
+                              }`}
+                            >
+                              {item.status === "pending" && "Pendiente"}
+                              {item.status === "running" && "Descargando..."}
+                              {item.status === "success" && (item.message || "Completado")}
+                              {item.status === "error" && (item.message || "Error")}
+                            </span>
+                            {item.status === "success" ? (
+                              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                            ) : item.status === "error" ? (
+                              <XCircle className="h-3.5 w-3.5 text-red-400" />
+                            ) : item.status === "running" ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" />
+                            ) : (
+                              <Clock className="h-3.5 w-3.5 text-gray-600" />
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                      <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-white/10">
+                        <div
+                          className="h-full rounded-full bg-gradient-to-r from-sky-500 to-blue-500 transition-all"
+                          style={{
+                            width: `${
+                              (downloadItems.filter((item) => item.status === "success").length /
+                                downloadItems.length) *
+                              100
+                            }%`,
+                          }}
+                        />
+                      </div>
+                    </div>
                   )}
                   {group.key === "download" && (
                     <div className="flex flex-wrap items-center gap-3 rounded-lg border border-white/10 bg-white/[0.02] px-3 py-2 text-[11px] text-gray-400">
