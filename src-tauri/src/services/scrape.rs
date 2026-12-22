@@ -33,7 +33,6 @@ const PAUSE_MARKERS: [&str; 5] = [
 
 #[derive(Debug, Clone)]
 pub struct ScrapeInput {
-    pub tmdb_id: i64,
     pub title: String,
     pub year: Option<String>,
     /// Content type name from the API ("Serie", "Película", ...).
@@ -330,10 +329,6 @@ pub fn pick_entry(entries: &[DownloadEntry]) -> Option<&DownloadEntry> {
         latino
     };
     pool.into_iter().min_by_key(|entry| entry_priority(entry))
-}
-
-pub fn best_entry(entries: &[DownloadEntry]) -> Option<&DownloadEntry> {
-    entries.iter().min_by_key(|entry| entry_priority(entry))
 }
 
 /// Mediafire serves an HTML page with the real file link; these are the same
@@ -649,7 +644,7 @@ mod tests {
             DownloadEntry { url: "https://www.mediafire.com/file/x".into(), ..Default::default() },
             DownloadEntry { url: "magnet:?xt=urn:btih:x".into(), ..Default::default() },
         ];
-        assert_eq!(best_entry(&entries).unwrap().url, "https://www.mediafire.com/file/x");
+        assert_eq!(pick_entry(&entries).unwrap().url, "https://www.mediafire.com/file/x");
     }
 
     #[test]

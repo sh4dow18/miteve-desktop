@@ -509,7 +509,6 @@ async fn execute(
         let source = scrape::find_source(
             &run.config,
             &ScrapeInput {
-                tmdb_id: run.input.tmdb_id,
                 title: run.input.title.clone(),
                 year: run.input.year.clone(),
                 content_type: run.input.content_type.clone(),

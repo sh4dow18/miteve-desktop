@@ -34,6 +34,9 @@ impl SessionInfo {
         now >= self.expires_at
     }
 
+    /// Parity with the web admin guard. The frontend checks `authorities`
+    /// itself, so this stays as the tested Rust-side contract.
+    #[allow(dead_code)]
     pub fn can_read_admin(&self) -> bool {
         self.authorities.iter().any(|a| a == "read-admin-page")
     }
