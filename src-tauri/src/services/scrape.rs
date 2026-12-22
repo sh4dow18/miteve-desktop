@@ -306,8 +306,20 @@ pub fn is_latino_lang(lang: &str) -> bool {
     ["latino", "latin", "latín", "dobl"].iter().any(|tag| lang.contains(tag))
 }
 
-/// Prefer latino entries, then mediafire > mega > torrent > other.
+/// Mediafire first (latino when available), then latino entries, then
+/// mediafire > mega > torrent > other. Torrent is only a fallback.
 pub fn pick_entry(entries: &[DownloadEntry]) -> Option<&DownloadEntry> {
+    let mediafire: Vec<&DownloadEntry> = entries
+        .iter()
+        .filter(|entry| entry_priority(entry) == 0)
+        .collect();
+    if !mediafire.is_empty() {
+        return mediafire
+            .iter()
+            .find(|entry| is_latino_lang(&entry.lang))
+            .copied()
+            .or_else(|| mediafire.first().copied());
+    }
     let latino: Vec<&DownloadEntry> = entries
         .iter()
         .filter(|entry| is_latino_lang(&entry.lang))
@@ -647,6 +659,23 @@ mod tests {
             DownloadEntry { url: "https://www.mediafire.com/file/es".into(), lang: "Latino".into(), ..Default::default() },
         ];
         assert_eq!(pick_entry(&entries).unwrap().url, "https://www.mediafire.com/file/es");
+    }
+
+    #[test]
+    fn never_prefers_torrent_over_mediafire() {
+        let entries = vec![
+            DownloadEntry {
+                url: "magnet:?xt=urn:btih:x".into(),
+                lang: "Latino".into(),
+                ..Default::default()
+            },
+            DownloadEntry {
+                url: "https://www.mediafire.com/file/jp".into(),
+                lang: "Japonés".into(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(pick_entry(&entries).unwrap().url, "https://www.mediafire.com/file/jp");
     }
 
     #[test]
