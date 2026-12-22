@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod anime_fallback;
 pub mod config;
 pub mod download;
 pub mod error;

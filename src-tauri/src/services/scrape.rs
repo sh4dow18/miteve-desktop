@@ -12,7 +12,7 @@ use reqwest::header::HeaderValue;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{error::AppError, tmdb::is_series};
+use super::{anime_fallback, error::AppError, tmdb::is_series};
 
 pub const LAMOVIE_ORG: &str = "https://lamovie.org";
 pub const LAMOVIE_LA: &str = "https://lamovie.la";
@@ -497,13 +497,35 @@ pub async fn find_source(
     }
 
     let picked = pick_best_post(&posts, &input.title, input.year.as_deref(), want_series);
-    let post = picked.ok_or_else(|| {
-        AppError::NotFound(format!(
-            "no source found for '{}' ({})",
-            input.title,
-            attempts.join("; ")
-        ))
-    })?.clone();
+    let post = match picked {
+        Some(post) => post.clone(),
+        None => {
+            // Anime coverage gap: lamovie has nothing, try the anime chain.
+            if want_series {
+                if let (Some(season), Some(episode)) = (input.season, input.episode) {
+                    let anime_input = anime_fallback::AnimeInput {
+                        title: &input.title,
+                        season,
+                        episode,
+                    };
+                    if let Some(source) = anime_fallback::find_anime_source(&anime_input).await? {
+                        let download_url = anime_fallback::resolve_source(&source).await?;
+                        return Ok(ScrapeResult {
+                            provider: source.provider,
+                            page_url: source.page_url,
+                            download_url,
+                            all_downloads: Vec::new(),
+                        });
+                    }
+                }
+            }
+            return Err(AppError::NotFound(format!(
+                "no source found for '{}' ({})",
+                input.title,
+                attempts.join("; ")
+            )));
+        }
+    };
 
     let fast_api = post.source_api.clone();
     let post_id = if lamovie_is_series(&post.kind) {
