@@ -468,6 +468,11 @@ async fn manual_download(
             let _ = window.close();
             return Ok(false);
         }
+        // The user may close the window without downloading: stop waiting so
+        // the torrent fallback can run.
+        if !window.is_visible().unwrap_or(false) {
+            return Ok(false);
+        }
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         let candidate = std::fs::read_dir(&downloads)?
             .filter_map(|entry| entry.ok())
