@@ -7,7 +7,8 @@ export type PipelineStep =
   | "packageDash"
   | "verify"
   | "upload"
-  | "register";
+  | "register"
+  | "update";
 
 export type PipelineStepStatus = "idle" | "running" | "success" | "error" | "skipped";
 

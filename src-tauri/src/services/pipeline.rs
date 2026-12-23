@@ -35,10 +35,11 @@ pub enum Step {
     Verify,
     Upload,
     Register,
+    Update,
 }
 
 impl Step {
-    pub const ALL: [Step; 9] = [
+    pub const ALL: [Step; 10] = [
         Step::Scrape,
         Step::Download,
         Step::Decompress,
@@ -48,6 +49,7 @@ impl Step {
         Step::Verify,
         Step::Upload,
         Step::Register,
+        Step::Update,
     ];
 }
 
@@ -289,6 +291,7 @@ fn step_id(step: &Step) -> &'static str {
         Step::Verify => "verify",
         Step::Upload => "upload",
         Step::Register => "register",
+        Step::Update => "update",
     }
 }
 
@@ -1235,18 +1238,22 @@ async fn execute(
 
     // 9. Register (content + seasons + suggestion status)
     if run.step_start(Step::Register, "registering content")? {
-        register(&api, &run).await?;
+        register_content(&api, &run).await?;
         run.step_done(Step::Register, "content registered");
+    }
+    if run.step_start(Step::Update, "updating content")? {
+        update_content(&api, &run).await?;
+        run.step_done(Step::Update, "content updated");
     }
     Ok(())
 }
 
-async fn register(api: &ApiClient, run: &Run) -> Result<(), AppError> {
+async fn register_content(api: &ApiClient, run: &Run) -> Result<(), AppError> {
     let details = tmdb::fetch_details(&run.config, run.input.tmdb_id, &run.input.content_type).await?;
     let type_id: i64 = if run.series { 2 } else { 1 };
 
     let existing = api.get_content_by_tmdb(run.input.tmdb_id).await?;
-    let (content_id, mut request) = match existing {
+    let (content_id, request) = match existing {
         Some(content) => {
             run.handle.push_log(format!("content already exists (ID {}), continuing with episodes...", content.id));
             (content.id.clone(), content.to_request(true))
@@ -1305,6 +1312,19 @@ async fn register(api: &ApiClient, run: &Run) -> Result<(), AppError> {
         }
     };
 
+    run.handle.push_log(format!("registered content: {content_id}"));
+    let _ = request;
+    Ok(())
+}
+
+async fn update_content(api: &ApiClient, run: &Run) -> Result<(), AppError> {
+    let details = tmdb::fetch_details(&run.config, run.input.tmdb_id, &run.input.content_type).await?;
+    let existing = api
+        .get_content_by_tmdb(run.input.tmdb_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("no content registered to update".into()))?;
+    let content_id = existing.id.clone();
+    let mut request = existing.to_request(false);
     request.coming_soon = false;
     api.update_content(&content_id, &request).await?;
     run.handle.push_log(format!("content updated (comingSoon=false): {content_id}"));

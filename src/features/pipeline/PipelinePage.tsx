@@ -91,10 +91,10 @@ const GROUPS: Group[] = [
     key: "update",
     title: "Actualizar Contenido",
     description: "Quita Próximamente y registra/actualiza capítulos (serie) o solo actualiza película.",
-    note: "Se completa junto con el registro.",
+    note: "Se ejecuta después de la subida.",
     icon: RotateCw,
     tone: "bg-emerald-500",
-    steps: ["register"],
+    steps: ["update"],
   },
 ];
 
@@ -106,7 +106,7 @@ const BADGES: Record<PipelineStepStatus, { label: string; className: string }> =
   skipped: { label: "OMITIDO", className: "border-sky-500/40 text-sky-300" },
 };
 
-const TOTAL_STEPS = 9;
+const TOTAL_STEPS = 10;
 
 function groupStatus(job: PipelineJob | null, steps: PipelineStep[]): PipelineStepStatus {
   if (!job) return "idle";
@@ -304,9 +304,10 @@ export function PipelinePage() {
     const stepGroups: Array<[string, string]> = [
       ["scrape", "download"],
       ["decompress", "decompress"],
+      ["register", "register"],
       ["transcode1080", "packageDash"],
       ["verify", "upload"],
-      ["register", "register"],
+      ["update", "update"],
     ];
     const startGroup = fromStep
       ? Math.max(stepGroups.findIndex(([candidate]) => candidate === fromStep), 0)
@@ -350,6 +351,7 @@ export function PipelinePage() {
           const final = stepMajor ? await waitForDone(jobId) : started;
           if (final && stepMajor && first === "scrape") {
             const downloadState = final.steps.find((stepState) => stepState.step === "download");
+            const errorState = final.steps.find((stepState) => stepState.status === "error");
             const failed = final.status === "failed" || downloadState?.status === "error";
             setDownloadItems((items) =>
               items.map((item, position) =>
@@ -357,7 +359,9 @@ export function PipelinePage() {
                   ? {
                       ...item,
                       status: failed ? ("error" as const) : ("success" as const),
-                      message: downloadState?.message ?? undefined,
+                      message: failed
+                        ? downloadState?.message ?? errorState?.message ?? "Error sin detalle"
+                        : `episode-${item.episode}.rar`,
                     }
                   : item,
               ),
