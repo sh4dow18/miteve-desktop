@@ -664,6 +664,10 @@ async fn execute(
         .map_err(|e| AppError::Config(format!("cannot resolve app data dir: {e}")))?;
     let workdir = workdir_for(&app_data, input.report_id, input.season, input.episode);
     std::fs::create_dir_all(&workdir)?;
+    // Run the whole job inside its workdir: some ffmpeg muxers write their
+    // segments relative to the process cwd, and in dev the watcher would
+    // rebuild the app if files appeared under src-tauri.
+    std::env::set_current_dir(&workdir).ok();
 
     let series = tmdb::is_series(&input.content_type);
     let base_title = input.custom_title.clone().unwrap_or_else(|| input.title.clone());
@@ -1097,8 +1101,19 @@ async fn execute(
     let dash_dir = run.workdir.join(&run.slug);
     let manifest = dash_dir.join("manifest.mpd");
     if run.step_start(Step::PackageDash, "packaging DASH")? {
-        if manifest.exists() {
-            run.step_skip(Step::PackageDash, "manifest already exists");
+        // A manifest alone is not enough: an interrupted run can leave only
+        // manifest.mpd + subs.vtt. Require real segments before skipping.
+        let has_segments = manifest.exists()
+            && dash_dir.join("init-stream0.m4s").exists()
+            && std::fs::read_dir(&dash_dir)
+                .map(|entries| {
+                    entries.flatten().any(|entry| {
+                        entry.file_name().to_string_lossy().starts_with("chunk-stream0-")
+                    })
+                })
+                .unwrap_or(false);
+        if has_segments {
+            run.step_skip(Step::PackageDash, "manifest and segments already exist");
         } else {
             if !av1.exists() || !low.exists() {
                 return Err(AppError::NotFound(
@@ -1162,6 +1177,23 @@ async fn execute(
             ],
         )
         .await?;
+        // Bring any segment the muxer wrote outside the DASH folder into it.
+        if let Ok(cwd) = std::env::current_dir() {
+            if cwd != dash_dir {
+                if let Ok(entries) = std::fs::read_dir(&cwd) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        let generated = name.starts_with("chunk-stream")
+                            || name.starts_with("init-stream")
+                            || name.starts_with("media_")
+                            || name == "master.m3u8";
+                        if generated && entry.path().is_file() {
+                            let _ = std::fs::rename(entry.path(), dash_dir.join(&name));
+                        }
+                    }
+                }
+            }
+        }
         let dash_subs = dash_dir.join("subs.vtt");
         if subs_out.exists() {
             std::fs::rename(&subs_out, &dash_subs).ok();
@@ -1220,6 +1252,23 @@ async fn register(api: &ApiClient, run: &Run) -> Result<(), AppError> {
             (content.id.clone(), content.to_request(true))
         }
         None => {
+            // The API rejects container id 0: pick a real one, like the web does.
+            let containers = api.get_containers().await.unwrap_or_default();
+            let container_id = containers.first().map(|container| container.id as i64).unwrap_or(1);
+            let api_genres = api.get_genres().await.unwrap_or_default();
+            let mut genre_ids: Vec<i64> = details
+                .genres
+                .iter()
+                .filter_map(|name| {
+                    api_genres
+                        .iter()
+                        .find(|genre| genre.name.eq_ignore_ascii_case(name))
+                        .map(|genre| genre.id as i64)
+                })
+                .collect();
+            if genre_ids.is_empty() {
+                genre_ids = api_genres.first().map(|genre| genre.id as i64).into_iter().collect();
+            }
             let request = ContentRequest {
                 tmdb_id: run.input.tmdb_id,
                 title: details.title.clone(),
@@ -1236,8 +1285,8 @@ async fn register(api: &ApiClient, run: &Run) -> Result<(), AppError> {
                 coming_soon: true,
                 note: None,
                 type_id,
-                genres_list: Vec::new(),
-                container_id: 0,
+                genres_list: genre_ids,
+                container_id,
                 container_position: 0,
             };
             match api.create_content(&request).await {
