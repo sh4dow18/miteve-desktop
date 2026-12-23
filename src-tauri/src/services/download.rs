@@ -243,6 +243,8 @@ pub async fn download_torrent(
     command
         .arg("--seed-time=0")
         .arg("--summary-interval=5")
+        // Abort a dead torrent (no peers) instead of hanging forever.
+        .arg("--bt-stop-timeout=60")
         .arg("--dir")
         .arg(&temp)
         .arg("--allow-overwrite=true");
@@ -290,7 +292,12 @@ pub async fn download_torrent(
         let mut stderr = stderr;
         stderr.truncate(500);
         let _ = tokio::fs::remove_dir_all(&temp).await;
-        return Err(AppError::Unavailable(format!("aria2c falló: {stderr}")));
+        let detail = if stderr.trim().is_empty() {
+            "sin salida de error (¿torrent sin pares/semillas o descarga detenida?)".to_string()
+        } else {
+            stderr.trim().chars().take(600).collect::<String>()
+        };
+        return Err(AppError::Unavailable(format!("aria2c falló: {detail}")));
     }
 
     let video = largest_video(&temp)?;

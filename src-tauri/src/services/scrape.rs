@@ -611,19 +611,42 @@ pub async fn find_source(
 
     let mut fallback_reason = None;
     let download_url = if raw.to_lowercase().contains("mediafire.com") {
-        match resolve_mediafire(&client, &raw, None).await {
-            Ok(direct) => direct,
-            Err(error) => match torrent_candidate(&entries) {
-                Some(torrent) => {
-                    fallback_reason = Some(error.to_string());
-                    torrent
+        // Try every Mediafire entry: each mirror file can be dead (404) or
+        // blocked independently.
+        let mediafire_urls: Vec<String> = entries
+            .iter()
+            .filter_map(|entry| {
+                let url = if entry.url_raw.is_empty() { entry.url.clone() } else { entry.url_raw.clone() };
+                if url.to_lowercase().contains("mediafire.com") { Some(url) } else { None }
+            })
+            .collect();
+        let mut resolved = None;
+        let mut last_error = None;
+        for page in &mediafire_urls {
+            match resolve_mediafire(&client, page, None).await {
+                Ok(direct) => {
+                    resolved = Some(direct);
+                    break;
                 }
-                None => {
-                    return Err(AppError::Unavailable(format!(
-                        "{error}; no torrent entry available either"
-                    )))
+                Err(error) => last_error = Some(error),
+            }
+        }
+        match resolved {
+            Some(direct) => direct,
+            None => {
+                let error = last_error.expect("at least one mediafire url was tried");
+                match torrent_candidate(&entries) {
+                    Some(torrent) => {
+                        fallback_reason = Some(error.to_string());
+                        torrent
+                    }
+                    None => {
+                        return Err(AppError::Unavailable(format!(
+                            "{error}; no torrent entry available either"
+                        )))
+                    }
                 }
-            },
+            }
         }
     } else if raw.starts_with("magnet:") || raw.ends_with(".torrent") {
         // The download step can still use the torrent through aria2c.
