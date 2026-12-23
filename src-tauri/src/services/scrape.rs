@@ -618,7 +618,11 @@ pub async fn find_source(
                     fallback_reason = Some(error.to_string());
                     torrent
                 }
-                None => return Err(error),
+                None => {
+                    return Err(AppError::Unavailable(format!(
+                        "{error}; no torrent entry available either"
+                    )))
+                }
             },
         }
     } else if raw.starts_with("magnet:") || raw.ends_with(".torrent") {
@@ -637,23 +641,31 @@ pub async fn find_source(
     })
 }
 
-/// Torrent fallback candidate: 1080p latino entry, `.torrent` URL preferred
-/// over a magnet link (same preference as the API).
+/// Torrent fallback candidate, tiered like a preference list: 1080p latino
+/// first, then any 1080p, then latino, then any torrent; `.torrent` URL
+/// preferred over a magnet link (same preference as the API).
 pub fn torrent_candidate(entries: &[DownloadEntry]) -> Option<String> {
-    let mut candidates: Vec<&DownloadEntry> = entries
+    let mut candidates: Vec<(u8, &DownloadEntry)> = entries
         .iter()
-        .filter(|entry| {
+        .filter_map(|entry| {
             let url = if entry.url_raw.is_empty() { &entry.url } else { &entry.url_raw };
-            url.starts_with("magnet:") || url.to_lowercase().contains(".torrent")
+            if !(url.starts_with("magnet:") || url.to_lowercase().contains(".torrent")) {
+                return None;
+            }
+            let hd = entry.quality.to_lowercase().contains("1080p");
+            let latino = is_latino_lang(&entry.lang);
+            let rank = match (hd, latino) {
+                (true, true) => 0,
+                (true, false) => 1,
+                (false, true) => 2,
+                (false, false) => 3,
+            };
+            let torrent_file = if url.to_lowercase().contains(".torrent") { 0 } else { 1 };
+            Some((rank * 2 + torrent_file, entry))
         })
-        .filter(|entry| entry.quality.to_lowercase().contains("1080p"))
-        .filter(|entry| is_latino_lang(&entry.lang))
         .collect();
-    candidates.sort_by_key(|entry| {
-        let url = if entry.url_raw.is_empty() { &entry.url } else { &entry.url_raw };
-        if url.to_lowercase().contains(".torrent") { 0 } else { 1 }
-    });
-    candidates.first().map(|entry| {
+    candidates.sort_by_key(|(score, _)| *score);
+    candidates.first().map(|(_, entry)| {
         if entry.url_raw.is_empty() { entry.url.clone() } else { entry.url_raw.clone() }
     })
 }
