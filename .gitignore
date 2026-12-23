@@ -27,3 +27,10 @@ dist-ssr
 .env
 .env.*
 !.env.example
+
+# Generated media/DASH output
+src-tauri/*.m4s
+src-tauri/*.m3u8
+src-tauri/*.webm
+src-tauri/*.mpd
+src-tauri/*.tmp
