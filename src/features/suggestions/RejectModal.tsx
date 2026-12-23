@@ -37,12 +37,13 @@ export function RejectModal({ report, onClose, onConfirm }: RejectModalProps) {
         role="dialog"
         aria-modal="true"
         aria-labelledby="reject-title"
-        className="w-full max-w-md rounded-2xl border border-white/10 bg-[#0b0b0f] p-6 shadow-2xl"
+        aria-describedby="reject-desc"
+        className="w-full max-w-md rounded-2xl border border-[#232735] bg-[#13151d] p-6 shadow-2xl"
       >
-        <h2 id="reject-title" className="text-lg font-semibold text-white">
+        <h2 id="reject-title" className="font-display text-lg font-semibold text-[#f3f4f8]">
           Rechazar sugerencia #{report.id}
         </h2>
-        <p className="mt-1 text-sm text-gray-400">
+        <p id="reject-desc" className="mt-1 text-sm text-[#9aa1b4]">
           Explica el motivo (mínimo 5 caracteres). Se enviará al usuario que la solicitó.
         </p>
         <textarea
@@ -52,18 +53,23 @@ export function RejectModal({ report, onClose, onConfirm }: RejectModalProps) {
           onChange={(event) => setReason(event.target.value)}
           placeholder="Motivo del rechazo…"
           autoFocus
-          className="mt-4 w-full resize-none rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm text-white outline-none focus:border-[#e50914]/60"
+          className="focus-ring mt-4 w-full resize-none rounded-xl border border-[#232735] bg-[#0e1017] px-3 py-2 text-sm text-[#f3f4f8] placeholder:text-[#6b7286] outline-none"
         />
-        <div className="mt-1 text-right text-xs text-gray-600">{reason.length}/500</div>
+        <div className="mt-1 text-right text-xs text-[#6b7286]">{reason.length}/500</div>
 
         <div className="mt-4 flex justify-end gap-3">
-          <button onClick={onClose} className="rounded-xl px-4 py-2 text-sm text-gray-300 hover:bg-white/5">
+          <button
+            type="button"
+            onClick={onClose}
+            className="focus-ring rounded-[10px] px-4 py-2 text-sm text-[#9aa1b4] hover:bg-white/5"
+          >
             Cancelar
           </button>
           <button
+            type="button"
             onClick={confirm}
             disabled={!valid || saving}
-            className="rounded-xl bg-gradient-to-b from-[#e50914] to-[#b5060e] px-4 py-2 text-sm font-semibold text-white shadow-lg shadow-[#e50914]/20 disabled:opacity-50"
+            className="focus-ring rounded-[10px] bg-[#d61a40] px-4 py-2 text-sm font-semibold text-white transition-[filter] hover:brightness-110 disabled:opacity-50"
           >
             {saving ? "Rechazando…" : "Rechazar"}
           </button>

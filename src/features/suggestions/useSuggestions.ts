@@ -17,17 +17,25 @@ export function useSuggestions() {
   const [error, setError] = useState<string | null>(null);
   const requestId = useRef(0);
 
-  const refreshCounts = useCallback(async () => {
-    try {
-      const [active, rejected] = await Promise.all([
-        commands.getSuggestions(0, 1),
-        commands.getRejectedSuggestions(0, 1),
-      ]);
-      setCounts({ active: active.totalElements, rejected: rejected.totalElements });
-    } catch {
-      // Counters are cosmetic: a failed fetch just hides them.
-    }
-  }, []);
+  const refreshCounts = useCallback(
+    async (currentTab: SuggestionTab, currentTotal: number, id: number) => {
+      try {
+        const other =
+          currentTab === "active"
+            ? await commands.getRejectedSuggestions(0, 1)
+            : await commands.getSuggestions(0, 1);
+        if (id !== requestId.current) return;
+        setCounts(
+          currentTab === "active"
+            ? { active: currentTotal, rejected: other.totalElements }
+            : { active: other.totalElements, rejected: currentTotal },
+        );
+      } catch {
+        // Counters are cosmetic: a failed fetch just hides them.
+      }
+    },
+    [],
+  );
 
   const load = useCallback(async () => {
     const id = ++requestId.current;
@@ -38,8 +46,10 @@ export function useSuggestions() {
         tab === "active"
           ? await commands.getSuggestions(page, PAGE_SIZE)
           : await commands.getRejectedSuggestions(page, PAGE_SIZE);
-      if (id === requestId.current) setData(result);
-      void refreshCounts();
+      if (id === requestId.current) {
+        setData(result);
+        void refreshCounts(tab, result.totalElements, id);
+      }
     } catch (err) {
       if (id === requestId.current) setError(friendlyError(err));
     } finally {

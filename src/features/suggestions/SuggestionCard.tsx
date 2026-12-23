@@ -1,18 +1,45 @@
 import { useEffect, useState } from "react";
-import { CalendarDays, Film, Flame, Mail, Star, Tv } from "lucide-react";
+import { Download, Eye, Film, Tv } from "lucide-react";
 
 import { commands } from "../../shared/api/client";
 import type { SuggestedContentReport, TmdbDetails } from "../../shared/api/types";
+import { SelectField } from "./SelectField";
+import { isSeries, posterTone } from "./suggestionFilters";
 
 export const STATUSES = [
-  { id: 1, label: "Solicitado", className: "border-yellow-500/40 bg-yellow-500/10 text-yellow-300" },
-  { id: 2, label: "Aprobado", className: "border-emerald-500/40 bg-emerald-500/10 text-emerald-300" },
-  { id: 3, label: "Rechazado", className: "border-[#e50914]/40 bg-[#e50914]/10 text-red-300" },
-  { id: 4, label: "Subido", className: "border-sky-500/40 bg-sky-500/10 text-sky-300" },
+  {
+    id: 1,
+    label: "Solicitado",
+    fg: "#fbbf24",
+    bg: "#2a2110",
+    className: "border-yellow-500/40 bg-yellow-500/10 text-yellow-300",
+  },
+  {
+    id: 2,
+    label: "Aprobado",
+    fg: "#34d399",
+    bg: "#0d2a20",
+    className: "border-emerald-500/40 bg-emerald-500/10 text-emerald-300",
+  },
+  {
+    id: 3,
+    label: "Rechazado",
+    fg: "#f87171",
+    bg: "#2d1215",
+    className: "border-[#e50914]/40 bg-[#e50914]/10 text-red-300",
+  },
+  {
+    id: 4,
+    label: "Subido",
+    fg: "#60a5fa",
+    bg: "#101f33",
+    className: "border-sky-500/40 bg-sky-500/10 text-sky-300",
+  },
 ] as const;
 
 interface SuggestionCardProps {
   report: SuggestedContentReport;
+  index: number;
   onStatusChange: (report: SuggestedContentReport, statusId: number) => void;
   onReject: (report: SuggestedContentReport) => void;
   onObtain: (report: SuggestedContentReport) => void;
@@ -21,13 +48,14 @@ interface SuggestionCardProps {
 
 export function SuggestionCard({
   report,
+  index,
   onStatusChange,
   onReject,
   onObtain,
   onOpenDetail,
 }: SuggestionCardProps) {
   const [tmdb, setTmdb] = useState<TmdbDetails | null>(null);
-  const isSeries = /serie|tv/i.test(report.contentTypeName);
+  const series = isSeries(report);
 
   useEffect(() => {
     let alive = true;
@@ -44,101 +72,117 @@ export function SuggestionCard({
     };
   }, [report.tmdbId, report.contentTypeName]);
 
-  const status = STATUSES.find((s) => s.id === report.statusId) ?? STATUSES[0];
-  const reportedAt = new Date(report.reportedAt).toLocaleString("es-ES", {
+  const status = STATUSES.find((option) => option.id === report.statusId) ?? STATUSES[0];
+  const reportedAt = new Date(report.reportedAt).toLocaleDateString("es-ES", {
     dateStyle: "medium",
-    timeStyle: "short",
   });
+  const title = tmdb?.title ?? `TMDB #${report.tmdbId}`;
+  const hasRating = !!tmdb && tmdb.rating > 0;
+  const meta = [series ? "Serie" : "Película", tmdb?.year, `TMDB #${report.tmdbId}`]
+    .filter(Boolean)
+    .join(" · ");
+
+  const posterSize = "w-[92px] self-stretch sm:w-[124px]";
 
   return (
-    <article className="flex gap-5 rounded-lg border border-white/10 bg-[#101013] p-3">
-      <div className="flex h-[135px] w-[90px] shrink-0 items-center justify-center overflow-hidden rounded-md bg-white/5">
-        {tmdb?.posterUrl ? (
-          <img
-            src={tmdb.posterUrl}
-            alt={`Póster de ${tmdb.title}`}
-            className="h-full w-full object-cover"
-            loading="lazy"
-          />
-        ) : isSeries ? (
-          <Tv className="h-8 w-8 text-gray-600" />
-        ) : (
-          <Film className="h-8 w-8 text-gray-600" />
-        )}
+    <article
+      className="suggestion-card animate-rise group relative flex flex-wrap gap-4 rounded-2xl border border-[#232735] bg-[#13151d] p-3.5 transition-[transform,translate,scale,border-color] duration-200 ease-[cubic-bezier(0.25,0.46,0.45,0.94)] before:pointer-events-none before:absolute before:inset-0 before:rounded-2xl before:content-[''] before:shadow-[0_16px_40px_rgba(0,0,0,0.45)] before:opacity-0 before:transition-opacity before:duration-300 before:ease-out hover:-translate-y-1 hover:border-[#4a5069] hover:before:opacity-100"
+      style={{ animationDelay: `${index * 60}ms` }}
+    >
+      <div className={`${posterSize} flex-none overflow-hidden rounded-[10px]`}>
+        <div className="poster-zoom h-full w-full transition-transform duration-300 ease-out group-hover:scale-[1.05]">
+          {tmdb?.posterUrl ? (
+            <img
+              src={tmdb.posterUrl}
+              alt={`Póster de ${title}`}
+              className="h-full w-full object-cover"
+              loading="lazy"
+            />
+          ) : (
+            <div
+              className="flex h-full w-full flex-col justify-between p-2.5 text-white"
+              style={{ backgroundColor: posterTone(report.tmdbId) }}
+            >
+              {series ? (
+                <Tv aria-hidden className="h-5 w-5 opacity-80" />
+              ) : (
+                <Film aria-hidden className="h-5 w-5 opacity-80" />
+              )}
+              <span className="font-display text-[10px] leading-tight font-bold [overflow-wrap:anywhere]">
+                TMDB #{report.tmdbId}
+              </span>
+            </div>
+          )}
+        </div>
       </div>
 
-      <div className="min-w-0 flex-1">
-        <div className="flex items-start justify-between gap-6">
-          <div className="min-w-0">
-            <h3 className="truncate text-[15px] font-semibold text-white">
-              {tmdb?.title ?? `TMDB #${report.tmdbId}`}
-            </h3>
-            <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-gray-400">
-              <span className="inline-flex items-center gap-1">
-                {isSeries ? <Tv className="h-3.5 w-3.5" /> : <Film className="h-3.5 w-3.5" />}
-                {isSeries ? "Serie" : "Película"}
-              </span>
-              {tmdb && tmdb.rating > 0 && (
-                <span className="inline-flex items-center gap-1 text-star">
-                  <Star className="h-3.5 w-3.5 fill-current" />
-                  {tmdb.rating.toFixed(1)}
-                </span>
-              )}
-              {tmdb?.year && <span>{tmdb.year}</span>}
-              <span>TMDB #{report.tmdbId}</span>
-            </div>
-            <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-gray-500">
-              <span>#{report.id}</span>
-              <span className="inline-flex items-center gap-1">
-                <Mail className="h-3.5 w-3.5" /> {report.userEmail}
-              </span>
-              <span className="inline-flex items-center gap-1">
-                <CalendarDays className="h-3.5 w-3.5" /> {reportedAt}
-              </span>
-            </div>
-          </div>
+      <div className="flex min-w-0 flex-1 basis-[220px] flex-col gap-2.5">
+        <div className="flex items-start justify-between gap-2.5">
+          <h2 className="font-display min-w-0 text-lg leading-tight text-[#f3f4f8] [overflow-wrap:anywhere]">
+            {title}
+          </h2>
+          <span
+            className={`flex-none text-sm font-bold ${hasRating ? "text-[#fbbf24]" : "text-[#8c93a7]"}`}
+            title={hasRating ? "Puntuación en TMDB" : "Sin puntuación en TMDB"}
+          >
+            ★ {hasRating ? tmdb.rating.toFixed(1) : "N/D"}
+          </span>
+        </div>
 
-          <div className="flex w-[158px] shrink-0 flex-col gap-2">
-            <button
-              onClick={() => onObtain(report)}
-              className="inline-flex items-center justify-center gap-1.5 rounded-md bg-gradient-to-b from-[#e50914] to-[#b5060e] px-3 py-1.5 text-xs font-semibold text-white shadow shadow-[#e50914]/20 hover:brightness-110"
-            >
-              <Flame className="h-3.5 w-3.5" /> Obtener contenido
-            </button>
-            <button
-              onClick={() => onOpenDetail(report)}
-              className="inline-flex items-center justify-center gap-1.5 rounded-md bg-blue-800/80 px-3 py-1.5 text-xs font-medium text-blue-100 hover:bg-blue-700/80"
-            >
-              Ver detalle
-            </button>
-            <select
-              value={report.statusId}
-              onChange={(event) => {
-                const next = Number(event.target.value);
-                if (next === 3) onReject(report);
-                else onStatusChange(report, next);
-              }}
-              aria-label={`Estado de la sugerencia #${report.id}`}
-              className={`rounded-md border px-2 py-1.5 text-xs font-medium outline-none ${status.className}`}
-            >
-              {STATUSES.map((option) => (
-                <option key={option.id} value={option.id} className="bg-[#141414] text-white">
-                  {option.label}
-                </option>
-              ))}
-            </select>
-          </div>
+        <div className="text-xs text-[#9aa1b4]">{meta}</div>
+
+        <div className="text-xs text-[#9aa1b4] [overflow-wrap:anywhere]">
+          {report.userEmail} · {reportedAt}
         </div>
 
         {report.message && (
-          <p className="mt-2 text-sm text-gray-400">“{report.message}”</p>
+          <p className="line-clamp-2 text-[13px] text-[#c9ceda]">“{report.message}”</p>
         )}
 
         {report.rejectionReason && (
-          <p className="mt-2 rounded-md border border-[#e50914]/30 bg-[#e50914]/10 px-3 py-2 text-xs text-red-300">
+          <div className="rounded-[10px] border border-[#f87171]/30 bg-[#2d1215] px-3 py-2 text-xs text-[#f87171]">
             Motivo del rechazo: {report.rejectionReason}
-          </p>
+          </div>
         )}
+
+        <div className="mt-auto flex flex-wrap items-center gap-2 pt-1">
+          <button
+            type="button"
+            onClick={() => onObtain(report)}
+            className="focus-ring inline-flex h-10 flex-1 basis-[150px] items-center justify-center gap-2 rounded-[10px] bg-[#d61a40] text-sm font-semibold text-white transition-[filter,transform] duration-150 hover:brightness-110 active:scale-[0.97]"
+          >
+            <Download aria-hidden className="h-4 w-4" /> Obtener contenido
+          </button>
+          <button
+            type="button"
+            onClick={() => onOpenDetail(report)}
+            className="focus-ring inline-flex h-10 items-center justify-center gap-2 rounded-[10px] border border-[#343a50] bg-[#1b1f2c] px-3.5 text-sm font-semibold text-[#f3f4f8] transition-[filter,transform] duration-150 hover:brightness-110 active:scale-[0.97]"
+          >
+            <Eye aria-hidden className="h-4 w-4" /> Ver detalle
+          </button>
+          <SelectField
+            label={`Estado de ${title}`}
+            value={report.statusId}
+            onChange={(next) => {
+              const statusId = Number(next);
+              if (statusId === 3) {
+                onReject(report);
+              } else {
+                onStatusChange(report, statusId);
+              }
+            }}
+            className="h-10 w-full rounded-[10px] font-semibold"
+            wrapperClassName="w-full"
+            style={{ color: status.fg, backgroundColor: status.bg, borderColor: status.fg }}
+            chevronColor={status.fg}
+          >
+            {STATUSES.map((option) => (
+              <option key={option.id} value={option.id}>
+                {option.label}
+              </option>
+            ))}
+          </SelectField>
+        </div>
       </div>
     </article>
   );

@@ -39,6 +39,16 @@ describe("useSuggestions", () => {
     expect(result.current.tab).toBe("rejected");
   });
 
+  it("keeps both tab counters fresh without refetching the loaded tab", async () => {
+    mocked.getSuggestions.mockResolvedValue({ content: [], totalPages: 1, totalElements: 5, number: 0 });
+    mocked.getRejectedSuggestions.mockResolvedValue({ content: [], totalPages: 1, totalElements: 3, number: 0 });
+    const { result } = renderHook(() => useSuggestions());
+    await waitFor(() => expect(result.current.counts).toEqual({ active: 5, rejected: 3 }));
+    expect(mocked.getSuggestions).toHaveBeenCalledTimes(1);
+    expect(mocked.getSuggestions).toHaveBeenCalledWith(0, 20);
+    expect(mocked.getRejectedSuggestions).toHaveBeenCalledWith(0, 1);
+  });
+
   it("updates a status and reloads the list", async () => {
     const { result } = renderHook(() => useSuggestions());
     await waitFor(() => expect(result.current.loading).toBe(false));
