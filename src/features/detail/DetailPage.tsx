@@ -6,6 +6,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { commands } from "../../shared/api/client";
 import type { TmdbDetails } from "../../shared/api/types";
 import { friendlyError } from "../../shared/lib/errors";
+import { withViewTransition } from "../../shared/lib/viewTransition";
 
 export function DetailPage() {
   const { tmdbId } = useParams();
@@ -59,7 +60,7 @@ export function DetailPage() {
       </div>
 
       <button
-        onClick={() => navigate(-1)}
+        onClick={() => withViewTransition(() => navigate(-1))}
         aria-label="Volver"
         className="absolute left-6 top-6 z-20 rounded-full border border-white/15 bg-black/50 p-2 text-gray-200 backdrop-blur transition hover:bg-black/70 hover:text-white"
       >
@@ -125,7 +126,7 @@ export function DetailPage() {
               <button
                 onClick={() => {
                   const params = new URLSearchParams({ tmdbId: String(tmdbId), type });
-                  navigate(`/pipeline/${reportId}?${params.toString()}`);
+                  withViewTransition(() => navigate(`/pipeline/${reportId}?${params.toString()}`));
                 }}
                 className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-b from-[#e50914] to-[#b5060e] px-4 py-2 text-sm font-semibold text-white shadow-lg shadow-[#e50914]/25 transition hover:brightness-110"
               >

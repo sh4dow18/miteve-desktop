@@ -5,6 +5,7 @@ import { toast } from "sonner";
 
 import type { SessionInfo, SuggestedContentReport } from "../../shared/api/types";
 import { friendlyError } from "../../shared/lib/errors";
+import { withViewTransition } from "../../shared/lib/viewTransition";
 import { RejectModal } from "./RejectModal";
 import { SuggestionCard } from "./SuggestionCard";
 import { SuggestionsToolbar } from "./SuggestionsToolbar";
@@ -55,7 +56,7 @@ export function SuggestionsPage({ onLogout }: SuggestionsPageProps) {
       tmdbId: String(report.tmdbId),
       type: report.contentTypeName,
     });
-    navigate(`/pipeline/${report.id}?${params.toString()}`);
+    withViewTransition(() => navigate(`/pipeline/${report.id}?${params.toString()}`));
   };
 
   const openDetail = (report: SuggestedContentReport) => {
@@ -63,7 +64,7 @@ export function SuggestionsPage({ onLogout }: SuggestionsPageProps) {
       type: report.contentTypeName,
       reportId: String(report.id),
     });
-    navigate(`/detail/${report.tmdbId}?${params.toString()}`);
+    withViewTransition(() => navigate(`/detail/${report.tmdbId}?${params.toString()}`));
   };
 
   const visible = useMemo(

@@ -3,6 +3,7 @@ import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { toast } from "sonner";
+import { withViewTransition } from "../../shared/lib/viewTransition";
 import {
   ArrowLeft,
   ArrowRight,
@@ -478,7 +479,7 @@ export function PipelinePage() {
     <div className="min-h-screen bg-background px-6 py-6 text-white">
       <div className="mx-auto max-w-4xl">
         <button
-          onClick={() => navigate(-1)}
+          onClick={() => withViewTransition(() => navigate(-1))}
           className="inline-flex items-center gap-2 text-sm text-gray-400 hover:text-white"
         >
           <ArrowLeft className="h-4 w-4" /> Volver

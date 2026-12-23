@@ -4,6 +4,7 @@ import { Toaster } from "sonner";
 
 import { commands } from "./shared/api/client";
 import type { SessionInfo } from "./shared/api/types";
+import { withViewTransition } from "./shared/lib/viewTransition";
 import { DetailPage } from "./features/detail/DetailPage";
 import { LoginPage } from "./features/login/LoginPage";
 import { PipelinePage } from "./features/pipeline/PipelinePage";
@@ -21,7 +22,7 @@ function AppRoutes({
   const logout = async () => {
     await commands.logout();
     onSession(null);
-    navigate("/", { replace: true });
+    withViewTransition(() => navigate("/", { replace: true }));
   };
 
   const canAdmin = session?.authorities.includes("read-admin-page") ?? false;
@@ -37,7 +38,7 @@ function AppRoutes({
             <LoginPage
               onLogin={(next) => {
                 onSession(next);
-                navigate("/suggestions", { replace: true });
+                withViewTransition(() => navigate("/suggestions", { replace: true }));
               }}
             />
           )
