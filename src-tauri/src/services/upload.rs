@@ -1,290 +1,234 @@
-//! Upload of processed DASH folders to the streaming server over plain SSH,
-//! mirroring what miteve-api does with `scp`/`ssh` shell commands. Instead of
-//! spawning external tools (no sshpass on Windows), the SSH channel is driven
-//! with the scp sink protocol: `scp -t <remote dir>` over an exec channel.
+//! Uploads finished DASH folders to the streaming server using the system
+//! OpenSSH tools (ssh/scp) - the same approach as miteve-api's UploadService -
+//! because the bundled libssh2 cannot negotiate the server's modern KEX
+//! algorithms (it only offers diffie-hellman-group*, the server only
+//! curve25519/ecdh/post-quantum).
 
-use std::fs::File;
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
-
-use ssh2::{MethodType, Session};
+use std::process::Command;
 
 use super::{config::AppConfig, error::AppError};
 
 const DEFAULT_REMOTE_ROOT: &str = "/media/sh4dow-server/Miteve/stream";
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UploadReport {
     pub remote_path: String,
-    pub files: u64,
+    pub files: usize,
     pub bytes: u64,
 }
 
-fn connect(config: &AppConfig) -> Result<Session, AppError> {
-    let host = config
-        .ssh_host
-        .as_deref()
+struct SshSettings {
+    host: String,
+    port: u16,
+    user: String,
+    password: Option<String>,
+    root: String,
+}
+
+fn required(value: Option<&str>, label: &str) -> Result<String, AppError> {
+    value
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| AppError::Config("SSH host is not configured".into()))?;
-    let user = config
-        .ssh_user
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| AppError::Config("SSH user is not configured".into()))?;
-    let password = config
-        .ssh_password
-        .as_deref()
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| AppError::Config("SSH password is not configured".into()))?;
-    let port = config.ssh_port.unwrap_or(22);
+        .map(str::to_string)
+        .ok_or_else(|| AppError::Config(format!("{label} is not configured")))
+}
 
-    let address = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| AppError::Network(format!("cannot resolve {host}:{port}: {e}")))?
-        .next()
-        .ok_or_else(|| AppError::Network(format!("no address for {host}:{port}")))?;
-    let tcp = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)
-        .map_err(|e| AppError::Network(format!("cannot connect to {host}:{port}: {e}")))?;
-    let _ = tcp.set_read_timeout(Some(Duration::from_secs(120)));
+fn settings(config: &AppConfig) -> Result<SshSettings, AppError> {
+    Ok(SshSettings {
+        host: required(config.ssh_host.as_deref(), "SSH host")?,
+        port: config.ssh_port.unwrap_or(22),
+        user: required(config.ssh_user.as_deref(), "SSH user")?,
+        password: config.ssh_password.clone().filter(|password| !password.is_empty()),
+        root: config
+            .remote_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|root| !root.is_empty())
+            .unwrap_or(DEFAULT_REMOTE_ROOT)
+            .trim_end_matches('/')
+            .to_string(),
+    })
+}
 
-    let mut session = Session::new().map_err(|e| AppError::Network(e.to_string()))?;
-    // The streaming server only offers modern algorithms (curve25519/ecdh KEX,
-    // rsa-sha2/ed25519 host keys, aes-gcm/ctr ciphers): list them explicitly so
-    // the bundled libssh2 negotiates an intersection instead of failing with
-    // "Unable to exchange encryption keys".
-    let set_pref = |method_type: MethodType, prefs: &str| {
-        session
-            .method_pref(method_type, prefs)
-            .map_err(|e| AppError::Config(format!("cannot set SSH method preferences: {e}")))
-    };
-    set_pref(
-        MethodType::Kex,
-        "curve25519-sha256@libssh.org,curve25519-sha256,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521",
-    )?;
-    set_pref(
-        MethodType::HostKey,
-        "ssh-ed25519,ecdsa-sha2-nistp256,rsa-sha2-512,rsa-sha2-256",
-    )?;
-    set_pref(
-        MethodType::CryptCs,
-        "aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes128-ctr",
-    )?;
-    set_pref(
-        MethodType::CryptSc,
-        "aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes128-ctr",
-    )?;
-    session.set_tcp_stream(tcp);
-    session
-        .handshake()
-        .map_err(|e| AppError::Network(format!("SSH handshake failed: {e}")))?;
-    session
-        .userauth_password(user, password)
-        .map_err(|e| AppError::Auth(format!("SSH authentication failed: {e}")))?;
-    if !session.authenticated() {
-        return Err(AppError::Auth("SSH authentication failed".into()));
+/// Askpass helper: OpenSSH reads the password from this script's stdout.
+/// The password travels through an env var, never the command line.
+fn askpass_script() -> Result<PathBuf, AppError> {
+    let path = std::env::temp_dir().join(format!("miteve-askpass-{}.cmd", std::process::id()));
+    let mut file = std::fs::File::create(&path)?;
+    writeln!(file, "@echo off")?;
+    writeln!(file, "echo %MITEVE_SSH_PASSWORD%")?;
+    Ok(path)
+}
+
+fn known_hosts_null() -> &'static str {
+    if cfg!(windows) {
+        "NUL"
+    } else {
+        "/dev/null"
     }
-    Ok(session)
 }
 
-fn exec(session: &Session, command: &str) -> Result<String, AppError> {
-    let mut channel = session
-        .channel_session()
-        .map_err(|e| AppError::Network(e.to_string()))?;
-    channel
-        .exec(command)
-        .map_err(|e| AppError::Network(format!("cannot run remote command: {e}")))?;
-    let mut output = String::new();
-    let _ = channel.read_to_string(&mut output);
-    channel
-        .wait_close()
-        .map_err(|e| AppError::Network(e.to_string()))?;
-    let code = channel.exit_status().unwrap_or(-1);
-    if code != 0 {
-        return Err(AppError::Unavailable(format!(
-            "remote command failed ({code}): {command}\n{output}"
-        )));
-    }
-    Ok(output)
-}
-
-fn ensure_dir(session: &Session, dir: &str) -> Result<(), AppError> {
-    exec(session, &format!("mkdir -p \"{}\"", dir.replace('"', "\\\""))).map(|_| ())
-}
-
-fn read_ack(channel: &mut ssh2::Channel) -> Result<(), AppError> {
-    let mut byte = [0u8; 1];
-    channel
-        .read_exact(&mut byte)
-        .map_err(|e| AppError::Network(format!("scp: no response from server: {e}")))?;
-    match byte[0] {
-        0 => Ok(()),
-        code @ (1 | 2) => {
-            let mut message = Vec::new();
-            let _ = channel.read_to_end(&mut message);
-            Err(AppError::Unavailable(format!(
-                "scp error {code}: {}",
-                String::from_utf8_lossy(&message).trim()
-            )))
+fn prepare(command: &mut Command, settings: &SshSettings, askpass: Option<&Path>) {
+    match (&settings.password, askpass) {
+        (Some(password), Some(askpass)) => {
+            command
+                .env("MITEVE_SSH_PASSWORD", password)
+                .env("SSH_ASKPASS", askpass)
+                .env("SSH_ASKPASS_REQUIRE", "force")
+                .env("DISPLAY", "localhost:0");
         }
-        other => Err(AppError::Network(format!("scp: unexpected response byte {other}"))),
-    }
-}
-
-fn sanitize_name(name: &str) -> String {
-    name.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
-        .collect()
-}
-
-fn upload_file(session: &Session, local: &Path, remote_dir: &str) -> Result<u64, AppError> {
-    let mut file = File::open(local)?;
-    let size = file.metadata()?.len();
-    let name = sanitize_name(&local.file_name().unwrap_or_default().to_string_lossy());
-
-    let mut channel = session
-        .channel_session()
-        .map_err(|e| AppError::Network(e.to_string()))?;
-    channel
-        .exec(&format!("scp -t \"{}\"", remote_dir.replace('"', "\\\"")))
-        .map_err(|e| AppError::Network(format!("cannot start scp: {e}")))?;
-    read_ack(&mut channel)?;
-
-    channel
-        .write_all(format!("C0644 {size} {name}\n").as_bytes())
-        .map_err(|e| AppError::Network(e.to_string()))?;
-    read_ack(&mut channel)?;
-
-    let mut buffer = vec![0u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        channel
-            .write_all(&buffer[..read])
-            .map_err(|e| AppError::Network(e.to_string()))?;
-    }
-    channel
-        .write_all(&[0u8])
-        .map_err(|e| AppError::Network(e.to_string()))?;
-    read_ack(&mut channel)?;
-
-    channel
-        .send_eof()
-        .map_err(|e| AppError::Network(e.to_string()))?;
-    channel
-        .wait_close()
-        .map_err(|e| AppError::Network(e.to_string()))?;
-    let code = channel.exit_status().unwrap_or(-1);
-    if code != 0 {
-        return Err(AppError::Unavailable(format!("scp exited with code {code}")));
-    }
-    Ok(size)
-}
-
-fn collect_files(root: &Path, current: &Path, out: &mut Vec<PathBuf>) -> Result<(), AppError> {
-    for entry in std::fs::read_dir(current)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            collect_files(root, &path, out)?;
-        } else {
-            out.push(path);
+        _ => {
+            command.args(["-o", "BatchMode=yes"]);
         }
     }
-    Ok(())
 }
 
-fn sanitize_rel(rel: &str) -> Result<String, AppError> {
-    let trimmed = rel.trim().trim_matches('/');
+fn run(mut command: Command, what: &str) -> Result<String, AppError> {
+    let output = command
+        .output()
+        .map_err(|e| AppError::Network(format!("{what} failed to run: {e}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail: String = stderr.trim().chars().take(600).collect();
+        return Err(AppError::Unavailable(format!("{what} exited with an error: {tail}")));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+fn ssh_command(settings: &SshSettings, remote_command: &str) -> Command {
+    let mut command = Command::new("ssh");
+    command
+        .arg("-p")
+        .arg(settings.port.to_string())
+        .args(["-o", "StrictHostKeyChecking=no"])
+        .args(["-o", &format!("UserKnownHostsFile={}", known_hosts_null())])
+        .arg(format!("{}@{}", settings.user, settings.host))
+        .arg(remote_command);
+    command
+}
+
+fn sanitize_rel(remote_rel: &str) -> Result<String, AppError> {
+    let trimmed = remote_rel.trim().trim_matches('/');
     if trimmed.is_empty() || trimmed.contains('\\') || trimmed.contains("..") {
-        return Err(AppError::Config(format!("invalid remote path: {rel}")));
+        return Err(AppError::Config(format!("invalid remote path: {remote_rel}")));
+    }
+    for segment in trimmed.split('/') {
+        let valid = !segment.is_empty()
+            && segment != "."
+            && segment
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+        if !valid {
+            return Err(AppError::Config(format!("invalid remote path: {remote_rel}")));
+        }
     }
     Ok(trimmed.to_string())
 }
 
-/// Uploads every file under `local_dir` into `{remote_root}/{remote_rel}/`,
-/// recreating the local folder structure.
+fn collect_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        if let Ok(entries) = std::fs::read_dir(&current) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    files.push(path);
+                }
+            }
+        }
+    }
+    files
+}
+
+/// Uploads `local_dir` so it lands at `{remote_root}/{remote_rel}`: the parent
+/// remote folder is created with `mkdir -p` and the folder is copied with
+/// `scp -r` (the local folder name is the last segment of `remote_rel`).
 pub fn upload_dir(
     config: &AppConfig,
     local_dir: &Path,
     remote_rel: &str,
 ) -> Result<UploadReport, AppError> {
     if !local_dir.is_dir() {
-        return Err(AppError::NotFound(format!(
-            "nothing to upload at {}",
+        return Err(AppError::Config(format!(
+            "upload source folder not found: {}",
             local_dir.display()
         )));
     }
+    let settings = settings(config)?;
     let rel = sanitize_rel(remote_rel)?;
-    let remote_root = config
-        .remote_root
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or(DEFAULT_REMOTE_ROOT)
-        .trim_end_matches('/')
-        .to_string();
-    let remote_base = format!("{remote_root}/{rel}");
+    let parent_rel = rel.rsplit_once('/').map(|(parent, _)| parent).unwrap_or("");
+    let remote_parent = if parent_rel.is_empty() {
+        settings.root.clone()
+    } else {
+        format!("{}/{}", settings.root, parent_rel)
+    };
+    let remote_path = format!("{}/{}", settings.root, rel);
+    let askpass = match settings.password {
+        Some(_) => Some(askpass_script()?),
+        None => None,
+    };
 
-    let session = connect(config)?;
+    let mut mkdir = ssh_command(&settings, &format!("mkdir -p \"{remote_parent}\""));
+    prepare(&mut mkdir, &settings, askpass.as_deref());
+    run(mkdir, "ssh mkdir")?;
 
-    let mut files = Vec::new();
-    collect_files(local_dir, local_dir, &mut files)?;
-    if files.is_empty() {
-        return Err(AppError::NotFound("no files to upload".into()));
-    }
+    let files = collect_files(local_dir);
+    let bytes: u64 = files
+        .iter()
+        .filter_map(|file| std::fs::metadata(file).ok())
+        .map(|meta| meta.len())
+        .sum();
 
-    let mut bytes = 0u64;
-    for file in &files {
-        let parent_rel = file
-            .parent()
-            .and_then(|parent| parent.strip_prefix(local_dir).ok())
-            .map(|parent| parent.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
-        let remote_dir = if parent_rel.is_empty() {
-            remote_base.clone()
-        } else {
-            format!("{remote_base}/{parent_rel}")
-        };
-        ensure_dir(&session, &remote_dir)?;
-        bytes += upload_file(&session, file, &remote_dir)?;
+    let mut scp = Command::new("scp");
+    scp.arg("-r")
+        .arg("-P")
+        .arg(settings.port.to_string())
+        .args(["-o", "StrictHostKeyChecking=no"])
+        .args(["-o", &format!("UserKnownHostsFile={}", known_hosts_null())])
+        .arg(local_dir)
+        .arg(format!("{}@{}:{}/", settings.user, settings.host, remote_parent));
+    prepare(&mut scp, &settings, askpass.as_deref());
+    run(scp, "scp upload")?;
+
+    if let Some(askpass) = askpass {
+        let _ = std::fs::remove_file(askpass);
     }
 
     Ok(UploadReport {
-        remote_path: remote_base,
-        files: files.len() as u64,
+        remote_path,
+        files: files.len(),
         bytes,
     })
 }
 
-/// Checks whether a path exists on the streaming server (`test -f` / `test -d`).
+/// Checks a remote file (or directory) under the configured remote root.
 pub fn remote_path_exists(
     config: &AppConfig,
     remote_rel: &str,
     is_dir: bool,
 ) -> Result<bool, AppError> {
-    let session = connect(config)?;
-    let remote_root = config
-        .remote_root
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or(DEFAULT_REMOTE_ROOT)
-        .trim_end_matches('/');
-    let path = format!("{remote_root}/{}", remote_rel.trim_start_matches('/'));
+    let settings = settings(config)?;
+    let rel = sanitize_rel(remote_rel)?;
+    let path = format!("{}/{}", settings.root, rel);
     let flag = if is_dir { "-d" } else { "-f" };
-    let output = exec(
-        &session,
-        &format!(
-            "test {flag} \"{}\" && echo EXISTS || echo MISSING",
-            path.replace('"', "\\\"")
-        ),
-    )?;
+    let askpass = match settings.password {
+        Some(_) => Some(askpass_script()?),
+        None => None,
+    };
+    let mut command = ssh_command(
+        &settings,
+        &format!("test {flag} \"{path}\" && echo EXISTS || echo MISSING"),
+    );
+    prepare(&mut command, &settings, askpass.as_deref());
+    let output = run(command, "ssh test")?;
+    if let Some(askpass) = askpass {
+        let _ = std::fs::remove_file(askpass);
+    }
     Ok(output.contains("EXISTS"))
 }
