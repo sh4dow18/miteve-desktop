@@ -970,8 +970,27 @@ async fn execute(
                     }
                 }
             } else {
-                find_media(&extract_dir)
-                    .ok_or_else(|| AppError::NotFound("no media file inside the archive".into()))?
+                let media = find_media(&extract_dir)
+                    .ok_or_else(|| AppError::NotFound("no media file inside the archive".into()))?;
+                // Normalize the name: later steps and the UI expect the
+                // canonical {rarBase}.mp4 even when the archive was already
+                // extracted in a previous run (no new entries this time).
+                let target = extract_dir.join(format!("{rar_base}.mp4"));
+                if media != target {
+                    if target.exists() {
+                        let _ = std::fs::remove_file(&target);
+                    }
+                    if std::fs::rename(&media, &target).is_err() {
+                        std::fs::copy(&media, &target)?;
+                        let _ = std::fs::remove_file(&media);
+                    }
+                    run.handle.push_log(format!(
+                        "normalized {} -> {}",
+                        media.display(),
+                        target.display()
+                    ));
+                }
+                target
             };
             run.handle.push_log(format!("extracted: {}", media.display()));
             run.media = Some(media);

@@ -902,7 +902,10 @@ export function PipelinePage() {
                         starting ||
                         running ||
                         !tmdbId ||
-                        (index > 0 && groupStatus(job, GROUPS[index - 1].steps) !== "success")
+                        (index > 0 &&
+                          !["success", "skipped"].includes(
+                            groupStatus(job, GROUPS[index - 1].steps),
+                          ))
                       }
                       title="Completa el paso anterior primero"
                       className="inline-flex items-center gap-2 rounded-lg bg-white px-4 py-1.5 text-sm font-semibold text-black hover:bg-gray-200 disabled:opacity-50"

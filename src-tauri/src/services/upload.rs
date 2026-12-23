@@ -9,7 +9,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ssh2::Session;
+use ssh2::{MethodType, Session};
 
 use super::{config::AppConfig, error::AppError};
 
@@ -54,6 +54,31 @@ fn connect(config: &AppConfig) -> Result<Session, AppError> {
     let _ = tcp.set_read_timeout(Some(Duration::from_secs(120)));
 
     let mut session = Session::new().map_err(|e| AppError::Network(e.to_string()))?;
+    // The streaming server only offers modern algorithms (curve25519/ecdh KEX,
+    // rsa-sha2/ed25519 host keys, aes-gcm/ctr ciphers): list them explicitly so
+    // the bundled libssh2 negotiates an intersection instead of failing with
+    // "Unable to exchange encryption keys".
+    let set_pref = |method_type: MethodType, prefs: &str| {
+        session
+            .method_pref(method_type, prefs)
+            .map_err(|e| AppError::Config(format!("cannot set SSH method preferences: {e}")))
+    };
+    set_pref(
+        MethodType::Kex,
+        "curve25519-sha256@libssh.org,curve25519-sha256,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521",
+    )?;
+    set_pref(
+        MethodType::HostKey,
+        "ssh-ed25519,ecdsa-sha2-nistp256,rsa-sha2-512,rsa-sha2-256",
+    )?;
+    set_pref(
+        MethodType::CryptCs,
+        "aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes128-ctr",
+    )?;
+    set_pref(
+        MethodType::CryptSc,
+        "aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes128-ctr",
+    )?;
     session.set_tcp_stream(tcp);
     session
         .handshake()
